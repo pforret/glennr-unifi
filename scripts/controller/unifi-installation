@@ -11,6 +11,12 @@
 #                                                                                                                                                                                                 #
 ###################################################################################################################################################################################################
 
+ |  UniFi Network Application Installation Script  |  Version 9.2.4
+  
+ - Improved the libssl installation process.
+ 
+ ####
+
  |  UniFi Network Application Installation Script  |  Version 9.2.3
   
  - Improved support files.

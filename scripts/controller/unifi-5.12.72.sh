@@ -77,7 +77,7 @@
 
 # Script                | UniFi Network/OS Easy Installation Script
 # Version               | 9.0.2
-# Script Version        | 9.2.3
+# Script Version        | 9.2.4
 # Application version   | 5.12.72
 # Debian Repo version   | 5.12.72-13103-1
 # UOS Server version    | 5.1.42
@@ -6043,6 +6043,26 @@ libssl_installation_check() {
         libssl_repo_url="${http_or_https}://security.ubuntu.com/ubuntu"
       else
         libssl_repo_url="${http_or_https}://ports.ubuntu.com"
+      fi
+    fi
+    # Prefer the distribution's native libssl3t64 package when it provides libssl3.
+    # This avoids installing an older standalone libssl3 .deb over files owned by packages such as openssl-provider-legacy on newer Ubuntu releases.
+    if [[ "${libssl_install_required}" == 'true' ]]; then
+      libssl3t64_candidate="$(apt-cache policy libssl3t64 2>/dev/null | awk '/Candidate:/ {print $2; exit}')"
+      if [[ -n "${libssl3t64_candidate}" && "${libssl3t64_candidate}" != '(none)' ]] && \
+         apt-cache show "libssl3t64=${libssl3t64_candidate}" 2>/dev/null | grep -Eiq '^Provides:.*(^|[[:space:],])libssl3([[:space:]=(,]|$)'; then
+        if dpkg --compare-versions "${libssl3t64_candidate}" ge "3.0.0"; then
+          echo -e "$(date +%F-%T.%6N) | Native libssl3t64 candidate ${libssl3t64_candidate} provides libssl3; attempting installation through APT..." &>> "${eus_dir}/logs/libssl.log"
+          check_dpkg_lock
+          if "${EUS_APT_ENV[@]}" env DEBIAN_FRONTEND='noninteractive' apt-get -y "${apt_options[@]}" -o Dpkg::Options::='--force-confdef' -o Dpkg::Options::='--force-confold' install libssl3t64 &>> "${eus_dir}/logs/libssl.log"; then
+            echo -e "${GREEN}#${RESET} Successfully installed the native libssl3t64 package! \\n"
+            unset libssl_install_required
+          else
+            apt-cache policy libssl3t64 libssl3 &>> "${eus_dir}/logs/libssl.log"
+            abort_reason="Failed to install the native libssl3t64 package required to satisfy libssl3."
+            abort
+          fi
+        fi
       fi
     fi
     if [[ "${libssl_install_required}" == 'true' ]]; then

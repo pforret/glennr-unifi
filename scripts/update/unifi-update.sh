@@ -3,7 +3,7 @@
 # UniFi Network Application Easy Update Script.
 # Script          | UniFi Network Easy Update Script
 # Version         | 9.9.9
-# Script Version  | 10.7.8
+# Script Version  | 10.7.9
 # Author          | Glenn Rietveld
 # Email           | glennrietveld8@hotmail.nl
 # Website         | https://GlennR.nl
@@ -3433,9 +3433,9 @@ check_dpkg_lock() {
   check_dpkg_interrupted
 }
 
-if ! [[ "${os_codename}" =~ (precise|maya|trusty|utopic|vivid|wily|yakkety|zesty|artful|qiana|rebecca|rafaela|rosa|xenial|sarah|serena|sonya|sylvia|bionic|tara|tessa|tina|tricia|cosmic|disco|eoan|focal|groovy|hirsute|impish|jammy|kinetic|lunar|mantic|noble|oracular|plucky|questing|resolute|stonking|wheezy|jessie|stretch|buster|bullseye|bookworm|trixie|forky|unstable) ]] || [[ -z "$(command -v apt)" ]]; then
+if ! [[ "${os_codename}" =~ (precise|maya|trusty|utopic|vivid|wily|yakkety|zesty|artful|qiana|rebecca|rafaela|rosa|xenial|sarah|serena|sonya|sylvia|bionic|tara|tessa|tina|tricia|cosmic|disco|eoan|focal|groovy|hirsute|impish|jammy|kinetic|lunar|mantic|noble|oracular|plucky|questing|resolute|stonking|wheezy|jessie|stretch|buster|bullseye|bookworm|trixie|forky|unstable) ]] || [[ -z "$(command -v apt)" || -z "$(command -v dpkg)" ]]; then
   if [[ -e "/etc/os-release" ]]; then full_os_details="$(sed ':a;N;$!ba;s/\n/\\n/g' /etc/os-release | sed 's/"/\\"/g')"; fi
-  if [[ -z "$(command -v apt)" ]]; then non_apt_based_linux="true"; fi
+  if [[ -z "$(command -v apt)" || -z "$(command -v dpkg)" ]]; then non_apt_based_linux="true"; fi
   unsupported_no_modify="true"
   get_distro
   if [[ "${non_apt_based_linux}" != 'true' ]]; then distro_support_missing_report="$(curl "${curl_argument[@]}" -X POST -H "Content-Type: application/json" -d "{\"distribution\": \"${os_id}\", \"codename\": \"${os_codename}\", \"script-name\": \"${script_name}\", \"script-version\": \"${local_version}\", \"full-os-details\": \"${full_os_details}\"}" https://api.glennr.nl/api/missing-distro-support 2> /dev/null | jq -r '.[]' 2> /dev/null)"; fi
@@ -6116,6 +6116,26 @@ libssl_installation_check() {
         libssl_repo_url="${http_or_https}://security.ubuntu.com/ubuntu"
       else
         libssl_repo_url="${http_or_https}://ports.ubuntu.com"
+      fi
+    fi
+    # Prefer the distribution's native libssl3t64 package when it provides libssl3.
+    # This avoids installing an older standalone libssl3 .deb over files owned by packages such as openssl-provider-legacy on newer Ubuntu releases.
+    if [[ "${libssl_install_required}" == 'true' ]]; then
+      libssl3t64_candidate="$(apt-cache policy libssl3t64 2>/dev/null | awk '/Candidate:/ {print $2; exit}')"
+      if [[ -n "${libssl3t64_candidate}" && "${libssl3t64_candidate}" != '(none)' ]] && \
+         apt-cache show "libssl3t64=${libssl3t64_candidate}" 2>/dev/null | grep -Eiq '^Provides:.*(^|[[:space:],])libssl3([[:space:]=(,]|$)'; then
+        if dpkg --compare-versions "${libssl3t64_candidate}" ge "3.0.0"; then
+          echo -e "$(date +%F-%T.%6N) | Native libssl3t64 candidate ${libssl3t64_candidate} provides libssl3; attempting installation through APT..." &>> "${eus_dir}/logs/libssl.log"
+          check_dpkg_lock
+          if "${EUS_APT_ENV[@]}" env DEBIAN_FRONTEND='noninteractive' apt-get -y "${apt_options[@]}" -o Dpkg::Options::='--force-confdef' -o Dpkg::Options::='--force-confold' install libssl3t64 &>> "${eus_dir}/logs/libssl.log"; then
+            echo -e "${GREEN}#${RESET} Successfully installed the native libssl3t64 package! \\n"
+            unset libssl_install_required
+          else
+            apt-cache policy libssl3t64 libssl3 &>> "${eus_dir}/logs/libssl.log"
+            abort_reason="Failed to install the native libssl3t64 package required to satisfy libssl3."
+            abort
+          fi
+        fi
       fi
     fi
     if [[ "${libssl_install_required}" == 'true' ]]; then
