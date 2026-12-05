@@ -77,7 +77,7 @@
 
 # Script                | UniFi Network/OS Easy Installation Script
 # Version               | 9.0.2
-# Script Version        | 9.2.4
+# Script Version        | 9.2.5
 # Application version   | 8.4.59
 # Debian Repo version   | 8.4.59-26648-1
 # UOS Server version    | 5.1.42
@@ -6000,28 +6000,33 @@ libssl_installation() {
 }
 
 libssl_installation_check() {
+  local libssl_dep_regex='libssl1\.0\.0$|libssl1\.1$|libssl3(t64)?$'
   if [[ -n "${mongodb_package_libssl}" ]]; then
     if apt-cache policy "^${mongodb_package_libssl}$" | grep -ioq "candidate"; then
       if [[ -n "${mongodb_package_version_libssl}" ]]; then
-        required_libssl_version="$(apt-cache depends "${mongodb_package_libssl}=${mongodb_package_version_libssl}" | sed -e 's/>//g' -e 's/<//g' | grep -io "libssl1.0.0$\\|libssl1.1$\\|libssl3$")"
+        required_libssl_version="$(apt-cache depends "${mongodb_package_libssl}=${mongodb_package_version_libssl}" 2> /dev/null | sed -e 's/>//g' -e 's/<//g' | grep -Eio "${libssl_dep_regex}" | head -n1)"
       else
-        required_libssl_version="$(apt-cache depends "${mongodb_package_libssl}" | sed -e 's/>//g' -e 's/<//g' | grep -io "libssl1.0.0$\\|libssl1.1$\\|libssl3$")"
+        required_libssl_version="$(apt-cache depends "${mongodb_package_libssl}" 2> /dev/null | sed -e 's/>//g' -e 's/<//g' | grep -Eio "${libssl_dep_regex}" | head -n1)"
       fi
+      required_libssl_version="${required_libssl_version%t64}"
       if ! [[ "${required_libssl_version}" =~ (libssl1.0.0|libssl1.1|libssl3) ]]; then echo -e "$(date +%F-%T.%6N) | mongodb_package_libssl was \"${mongodb_package_libssl}\", mongodb_package_version_libssl was \"${mongodb_package_version_libssl}\", required_libssl_version was \"${required_libssl_version}\"..." &>> "${eus_dir}/logs/libssl-dynamic-failure.log"; unset required_libssl_version; fi
       unset mongodb_package_libssl
       unset mongodb_package_version_libssl
     fi
   fi
   if [[ -z "${required_libssl_version}" ]]; then
-    if [[ "${mongo_version_max}" == '70' && -n "${mongo_version_max}" ]]; then
-      if grep -sioq "jammy" "/etc/apt/sources.list.d/mongodb-org-7.0.list" "/etc/apt/sources.list.d/mongodb-org-7.0.sources"; then
+    if [[ "${mongo_version_max}" == '80' ]]; then
+      required_libssl_version="libssl3"
+    elif [[ "${mongo_version_max}" =~ ^(60|70)$ ]]; then
+      if grep -sioq "jammy\\|noble\\|bookworm\\|trixie" /etc/apt/sources.list.d/mongodb-org-*.list /etc/apt/sources.list.d/mongodb-org-*.sources 2> /dev/null \
+         || "$(which dpkg)" -l libssl3 libssl3t64 2> /dev/null | awk '{print $1}' | grep -iq "^ii\\|^hi\\|^ri\\|^pi\\|^ui"; then
         required_libssl_version="libssl3"
       else
         required_libssl_version="libssl1.1"
       fi
-    elif [[ "${mongo_version_max}" -ge '36' && -n "${mongo_version_max}" ]]; then
+    elif [[ "${mongo_version_max}" =~ ^[0-9]+$ && "${mongo_version_max}" -ge '36' ]]; then
       required_libssl_version="libssl1.1"
-    elif [[ "${mongo_version_max}" -lt '36' && -n "${mongo_version_max}" ]]; then
+    elif [[ "${mongo_version_max}" =~ ^[0-9]+$ && "${mongo_version_max}" -lt '36' ]]; then
       required_libssl_version="libssl1.0.0"
     fi
   fi
