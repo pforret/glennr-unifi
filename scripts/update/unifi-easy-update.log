@@ -11,6 +11,14 @@
 #                                                                                                                                                                                                 #
 ###################################################################################################################################################################################################
 
+ |  UniFi Easy Update Script  |  Version 10.8.1
+  
+ - Improved UniFi OS/Network Application Server state handling.
+ - Improved Upgrade Menu building when UniFi OS Server and Network Application Server are installed.
+ - Improved the libssl installation process.
+
+ ####
+
  |  UniFi Easy Update Script  |  Version 10.8.0
   
  - Improved the libssl installation process.

@@ -77,7 +77,7 @@
 
 # Script                | UniFi Network/OS Easy Installation Script
 # Version               | 9.0.2
-# Script Version        | 9.2.5
+# Script Version        | 9.2.6
 # Application version   | 9.4.17
 # Debian Repo version   | 9.4.17-31023-1
 # UOS Server version    | 5.1.42
@@ -5906,18 +5906,67 @@ remove_older_adoptium_repositories() {
 #                                                                                                                                                                                                 #
 ###################################################################################################################################################################################################
 
+libssl_set_archive_bases() {
+  if [[ "${architecture}" =~ (amd64|i386) ]]; then
+    libssl_archive_base="${http_or_https}://archive.ubuntu.com/ubuntu"
+    libssl_security_base="${http_or_https}://security.ubuntu.com/ubuntu"
+  else
+    libssl_archive_base="${http_or_https}://ports.ubuntu.com/ubuntu-ports"
+    libssl_security_base="${libssl_archive_base}"
+  fi
+}
+
+libssl_package_urls() {
+  local suite base other_base index_tmp ext index_url filename index_data
+  if [[ -n "${libssl_package_name}" ]]; then
+    libssl_set_archive_bases
+    if ! index_tmp="$(mktemp --tmpdir=/tmp "libssl-index_XXXXX")"; then return 1; fi
+    for suite in ${libssl_index_suites}; do
+      if [[ "${suite}" == *"-security" ]]; then base="${libssl_security_base}"; other_base="${libssl_archive_base}"; else base="${libssl_archive_base}"; other_base="${libssl_security_base}"; fi
+      for base in "${base}" "${other_base}"; do
+        for ext in xz gz; do
+          if [[ "${ext}" == 'xz' ]] && ! command -v xz &> /dev/null; then continue; fi
+          index_url="${base}/dists/${suite}/main/binary-${architecture}/Packages.${ext}"
+          if curl "${curl_argument[@]}" --fail --output "${index_tmp}" "${index_url}" &>> "${eus_dir}/logs/libssl.log" && [[ -s "${index_tmp}" ]]; then
+            if [[ "${ext}" == 'xz' ]]; then index_data="$(xz -dc "${index_tmp}" 2>> "${eus_dir}/logs/libssl.log")"; else index_data="$(gzip -dc "${index_tmp}" 2>> "${eus_dir}/logs/libssl.log")"; fi
+            filename="$(awk -v pkg="${libssl_package_name}" '$0 == "Package: " pkg {found=1; next} /^$/ {found=0} found && /^Filename: / {print $2; found=0}' <<< "${index_data}")"
+            if [[ -n "${filename}" ]]; then echo -e "$(date +%F-%T.%6N) | ${index_url} resolved ${libssl_package_name} to ${filename}" &>> "${eus_dir}/logs/libssl.log"; echo "${base}/${filename}"; break 2; fi
+          fi
+          echo -e "$(date +%F-%T.%6N) | Failed to resolve ${libssl_package_name} via ${index_url}" &>> "${eus_dir}/logs/libssl.log"
+        done
+      done
+    done | awk '!seen[$0]++'
+    rm --force "${index_tmp}" &> /dev/null
+  else
+    while read -r filename; do
+      echo "${libssl_repo_url}/pool/main/o/${libssl_url_arg}/${filename}"
+    done < <(curl "${curl_argument[@]}" "${libssl_repo_url}/pool/main/o/${libssl_url_arg}/?C=M;O=D" | grep -Eaio "${libssl_grep_arg}" | cut -d'"' -f1)
+  fi
+}
+
 libssl_installation() {
   echo -e "${GRAY_R}#${RESET} Downloading libssl..."
   while read -r libssl_package; do
     libssl_package_empty="false"
     if ! libssl_temp="$(mktemp --tmpdir=/tmp "libssl${libssl_version}_XXXXX.deb")"; then abort_reason="Failed to create temporarily libssl download file."; abort; fi
-    echo -e "$(date +%F-%T.%6N) | Downloading ${libssl_repo_url}/pool/main/o/${libssl_url_arg}/${libssl_package} to ${libssl_temp}" &>> "${eus_dir}/logs/libssl.log"
-    if curl "${nos_curl_argument[@]}" --output "$libssl_temp" "${libssl_repo_url}/pool/main/o/${libssl_url_arg}/${libssl_package}" &>> "${eus_dir}/logs/libssl.log"; then
-      if command -v dpkg-deb &> /dev/null; then if ! dpkg-deb --info "${libssl_temp}" &> /dev/null; then echo -e "$(date +%F-%T.%6N) | The file downloaded via ${libssl_repo_url}/pool/main/o/${libssl_url_arg}/${libssl_package} was not a debian file format..." &>> "${eus_dir}/logs/libssl.log"; continue; fi; fi
+    echo -e "$(date +%F-%T.%6N) | Downloading ${libssl_package} to ${libssl_temp}" &>> "${eus_dir}/logs/libssl.log"
+    if curl "${nos_curl_argument[@]}" --fail --output "$libssl_temp" "${libssl_package}" &>> "${eus_dir}/logs/libssl.log"; then
+      if command -v dpkg-deb &> /dev/null; then
+        if ! dpkg-deb --info "${libssl_temp}" &> /dev/null; then echo -e "$(date +%F-%T.%6N) | The file downloaded via ${libssl_package} was not a debian file format..." &>> "${eus_dir}/logs/libssl.log"; rm --force "$libssl_temp" &> /dev/null; continue; fi
+        # xenial builds depend on multiarch-support, which no longer exists on newer releases; installing it would leave libssl permanently broken.
+        if dpkg-deb --field "${libssl_temp}" Depends 2> /dev/null | grep -q "multiarch-support" && ! dpkg-query --show --showformat='${Status}' multiarch-support 2> /dev/null | grep -q "ok installed" && ! apt-cache policy multiarch-support 2> /dev/null | grep -Eq "Candidate: [^(]"; then
+          echo -e "$(date +%F-%T.%6N) | ${libssl_package} depends on multiarch-support, which can't be satisfied on this system, skipping..." &>> "${eus_dir}/logs/libssl.log"; rm --force "$libssl_temp" &> /dev/null; continue
+        fi
+      fi
       if [[ "${libssl_download_success_message}" != 'true' ]]; then echo -e "${GREEN}#${RESET} Successfully downloaded libssl! \\n"; libssl_download_success_message="true"; fi
       check_dpkg_lock
       if [[ "${libssl_installing_message}" != 'true' ]]; then echo -e "${GRAY_R}#${RESET} Installing libssl..."; libssl_installing_message="true"; fi
-      if "${EUS_APT_ENV[@]}" env DEBIAN_FRONTEND='noninteractive' apt-get -y "${apt_downgrade_option[@]}" "${apt_options[@]}" -o Dpkg::Options::='--force-confdef' -o Dpkg::Options::='--force-confold' install "$libssl_temp" &>> "${eus_dir}/logs/libssl.log"; then
+      # dpkg first: apt refuses to install a local .deb while other packages (e.g. mongodb-org-server waiting for libssl1.0.0) already have unmet dependencies.
+      if DEBIAN_FRONTEND='noninteractive' "$(which dpkg)" --force-confdef --force-confold -i "$libssl_temp" &>> "${eus_dir}/logs/libssl.log"; then
+        echo -e "${GREEN}#${RESET} Successfully installed libssl! \\n"
+        libssl_install_success="true"
+        break
+      elif { check_dpkg_lock; "${EUS_APT_ENV[@]}" env DEBIAN_FRONTEND='noninteractive' apt-get -y "${apt_downgrade_option[@]}" "${apt_options[@]}" -o Dpkg::Options::='--force-confdef' -o Dpkg::Options::='--force-confold' install "$libssl_temp" &>> "${eus_dir}/logs/libssl.log"; }; then
         echo -e "${GREEN}#${RESET} Successfully installed libssl! \\n"
         libssl_install_success="true"
         break
@@ -5945,12 +5994,18 @@ libssl_installation() {
         get_apt_options
       fi
     else
-      abort_reason="Failed to download libssl."
-      abort
+      echo -e "$(date +%F-%T.%6N) | Failed to download ${libssl_package}..." &>> "${eus_dir}/logs/libssl.log"
+      rm --force "$libssl_temp" &> /dev/null
+      libssl_download_failed="true"
     fi
-  done < <(curl "${curl_argument[@]}" "${libssl_repo_url}/pool/main/o/${libssl_url_arg}/?C=M;O=D" | grep -Eaio "${libssl_grep_arg}" | cut -d'"' -f1)
+  done < <(libssl_package_urls)
   if [[ "${libssl_package_empty}" != 'false' ]]; then
-    curl "${curl_argument[@]}" "${libssl_repo_url}/pool/main/o/${libssl_url_arg}/?C=M;O=D" &> /tmp/EUS/libssl.html
+    if [[ -n "${libssl_package_name}" ]]; then
+      libssl_set_archive_bases
+      curl "${curl_argument[@]}" --head "${libssl_archive_base}/dists/${libssl_index_suites%% *}/main/binary-${architecture}/Packages.xz" &> /tmp/EUS/libssl.html
+    else
+      curl "${curl_argument[@]}" "${libssl_repo_url}/pool/main/o/${libssl_url_arg}/?C=M;O=D" &> /tmp/EUS/libssl.html
+    fi
     if ! [[ -s "${eus_dir}/logs/libssl-failure-debug-info.json" ]] || ! jq empty "${eus_dir}/logs/libssl-failure-debug-info.json"; then
       libssl_json_time="$(date +%F-%T.%6N)"
       if [[ "$(dpkg-query --showformat='${version}' --show jq 2> /dev/null | sed -e 's/.*://' -e 's/-.*//g' -e 's/[^0-9.]//g' -e 's/\.//g' | sort -V | tail -n1)" -ge "16" ]]; then
@@ -5995,6 +6050,7 @@ libssl_installation() {
     abort_reason="Failed to locate any libssl packages for version ${libssl_version}."
     abort
   fi
+  if [[ "${libssl_install_success}" != 'true' && "${libssl_download_failed}" == 'true' && "${libssl_install_failed_message}" != 'true' ]]; then abort_reason="Failed to download libssl."; abort; fi
   if [[ "${libssl_install_success}" != 'true' ]]; then apt-cache policy libc6 libssl3 &>> "${eus_dir}/logs/libssl.log"; abort_reason="Failed to install libssl."; abort; fi
   rm --force "$libssl_temp" 2> /dev/null
 }
@@ -6030,7 +6086,7 @@ libssl_installation_check() {
       required_libssl_version="libssl1.0.0"
     fi
   fi
-  unset libssl_install_required
+  unset libssl_install_required libssl_package_name libssl_index_suites libssl_download_failed libssl_install_failed_message
   if [[ "${required_libssl_version}" == 'libssl3' ]]; then
     libssl_version="3.0.0"
     libssl_url_arg="openssl"
@@ -6138,6 +6194,8 @@ libssl_installation_check() {
     libssl_version="1.0.2"
     libssl_url_arg="openssl1.0"
     libssl_grep_arg="libssl1.0.*${architecture}.deb"
+    libssl_package_name="libssl1.0.0"
+    libssl_index_suites="bionic-updates bionic-security bionic xenial-updates xenial-security xenial"
     if ! "$(which dpkg)" -l libssl1.0.0 2> /dev/null | awk '{print $1}' | grep -iq "^ii\\|^hi\\|^ri\\|^pi\\|^ui"; then
       libssl_install_required="true"
     elif [[ "$(dpkg-query --showformat='${Version}' --show libssl1.0.0 2> /dev/null | sed -e 's/.*://' -e 's/-.*//g' -e 's/[^0-9.]//g' -e 's/\.//g')" -lt "${libssl_version//./}" ]]; then
@@ -6152,7 +6210,7 @@ libssl_installation_check() {
     echo -e "$(date +%F-%T.%6N) | ${mongodb_package_libssl} doesn't appear to required libssl..." &>> "${eus_dir}/logs/libssl-dynamic-failure.log"
   fi
   if [[ "${libssl_install_required}" == 'true' ]]; then libssl_installation; fi
-  unset required_libssl_version
+  unset required_libssl_version libssl_package_name libssl_index_suites
 }
 
 ###################################################################################################################################################################################################

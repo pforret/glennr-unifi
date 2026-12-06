@@ -3,7 +3,7 @@
 # UniFi Network Application Easy Update Script.
 # Script          | UniFi Network Easy Update Script
 # Version         | 9.9.9
-# Script Version  | 10.8.0
+# Script Version  | 10.8.1
 # Author          | Glenn Rietveld
 # Email           | glennrietveld8@hotmail.nl
 # Website         | https://GlennR.nl
@@ -5976,18 +5976,67 @@ java_install_check() {
 #                                                                                                                                                                                                 #
 ###################################################################################################################################################################################################
 
+libssl_set_archive_bases() {
+  if [[ "${architecture}" =~ (amd64|i386) ]]; then
+    libssl_archive_base="${http_or_https}://archive.ubuntu.com/ubuntu"
+    libssl_security_base="${http_or_https}://security.ubuntu.com/ubuntu"
+  else
+    libssl_archive_base="${http_or_https}://ports.ubuntu.com/ubuntu-ports"
+    libssl_security_base="${libssl_archive_base}"
+  fi
+}
+
+libssl_package_urls() {
+  local suite base other_base index_tmp ext index_url filename index_data
+  if [[ -n "${libssl_package_name}" ]]; then
+    libssl_set_archive_bases
+    if ! index_tmp="$(mktemp --tmpdir=/tmp "libssl-index_XXXXX")"; then return 1; fi
+    for suite in ${libssl_index_suites}; do
+      if [[ "${suite}" == *"-security" ]]; then base="${libssl_security_base}"; other_base="${libssl_archive_base}"; else base="${libssl_archive_base}"; other_base="${libssl_security_base}"; fi
+      for base in "${base}" "${other_base}"; do
+        for ext in xz gz; do
+          if [[ "${ext}" == 'xz' ]] && ! command -v xz &> /dev/null; then continue; fi
+          index_url="${base}/dists/${suite}/main/binary-${architecture}/Packages.${ext}"
+          if curl "${curl_argument[@]}" --fail --output "${index_tmp}" "${index_url}" &>> "${eus_dir}/logs/libssl.log" && [[ -s "${index_tmp}" ]]; then
+            if [[ "${ext}" == 'xz' ]]; then index_data="$(xz -dc "${index_tmp}" 2>> "${eus_dir}/logs/libssl.log")"; else index_data="$(gzip -dc "${index_tmp}" 2>> "${eus_dir}/logs/libssl.log")"; fi
+            filename="$(awk -v pkg="${libssl_package_name}" '$0 == "Package: " pkg {found=1; next} /^$/ {found=0} found && /^Filename: / {print $2; found=0}' <<< "${index_data}")"
+            if [[ -n "${filename}" ]]; then echo -e "$(date +%F-%T.%6N) | ${index_url} resolved ${libssl_package_name} to ${filename}" &>> "${eus_dir}/logs/libssl.log"; echo "${base}/${filename}"; break 2; fi
+          fi
+          echo -e "$(date +%F-%T.%6N) | Failed to resolve ${libssl_package_name} via ${index_url}" &>> "${eus_dir}/logs/libssl.log"
+        done
+      done
+    done | awk '!seen[$0]++'
+    rm --force "${index_tmp}" &> /dev/null
+  else
+    while read -r filename; do
+      echo "${libssl_repo_url}/pool/main/o/${libssl_url_arg}/${filename}"
+    done < <(curl "${curl_argument[@]}" "${libssl_repo_url}/pool/main/o/${libssl_url_arg}/?C=M;O=D" | grep -Eaio "${libssl_grep_arg}" | cut -d'"' -f1)
+  fi
+}
+
 libssl_installation() {
   echo -e "${GRAY_R}#${RESET} Downloading libssl..."
   while read -r libssl_package; do
     libssl_package_empty="false"
     if ! libssl_temp="$(mktemp --tmpdir=/tmp "libssl${libssl_version}_XXXXX.deb")"; then abort_reason="Failed to create temporarily libssl download file."; abort; fi
-    echo -e "$(date +%F-%T.%6N) | Downloading ${libssl_repo_url}/pool/main/o/${libssl_url_arg}/${libssl_package} to ${libssl_temp}" &>> "${eus_dir}/logs/libssl.log"
-    if curl "${nos_curl_argument[@]}" --output "$libssl_temp" "${libssl_repo_url}/pool/main/o/${libssl_url_arg}/${libssl_package}" &>> "${eus_dir}/logs/libssl.log"; then
-      if command -v dpkg-deb &> /dev/null; then if ! dpkg-deb --info "${libssl_temp}" &> /dev/null; then echo -e "$(date +%F-%T.%6N) | The file downloaded via ${libssl_repo_url}/pool/main/o/${libssl_url_arg}/${libssl_package} was not a debian file format..." &>> "${eus_dir}/logs/libssl.log"; continue; fi; fi
+    echo -e "$(date +%F-%T.%6N) | Downloading ${libssl_package} to ${libssl_temp}" &>> "${eus_dir}/logs/libssl.log"
+    if curl "${nos_curl_argument[@]}" --fail --output "$libssl_temp" "${libssl_package}" &>> "${eus_dir}/logs/libssl.log"; then
+      if command -v dpkg-deb &> /dev/null; then
+        if ! dpkg-deb --info "${libssl_temp}" &> /dev/null; then echo -e "$(date +%F-%T.%6N) | The file downloaded via ${libssl_package} was not a debian file format..." &>> "${eus_dir}/logs/libssl.log"; rm --force "$libssl_temp" &> /dev/null; continue; fi
+        # xenial builds depend on multiarch-support, which no longer exists on newer releases; installing it would leave libssl permanently broken.
+        if dpkg-deb --field "${libssl_temp}" Depends 2> /dev/null | grep -q "multiarch-support" && ! dpkg-query --show --showformat='${Status}' multiarch-support 2> /dev/null | grep -q "ok installed" && ! apt-cache policy multiarch-support 2> /dev/null | grep -Eq "Candidate: [^(]"; then
+          echo -e "$(date +%F-%T.%6N) | ${libssl_package} depends on multiarch-support, which can't be satisfied on this system, skipping..." &>> "${eus_dir}/logs/libssl.log"; rm --force "$libssl_temp" &> /dev/null; continue
+        fi
+      fi
       if [[ "${libssl_download_success_message}" != 'true' ]]; then echo -e "${GREEN}#${RESET} Successfully downloaded libssl! \\n"; libssl_download_success_message="true"; fi
       check_dpkg_lock
       if [[ "${libssl_installing_message}" != 'true' ]]; then echo -e "${GRAY_R}#${RESET} Installing libssl..."; libssl_installing_message="true"; fi
-      if "${EUS_APT_ENV[@]}" env DEBIAN_FRONTEND='noninteractive' apt-get -y "${apt_downgrade_option[@]}" "${apt_options[@]}" -o Dpkg::Options::='--force-confdef' -o Dpkg::Options::='--force-confold' install "$libssl_temp" &>> "${eus_dir}/logs/libssl.log"; then
+      # dpkg first: apt refuses to install a local .deb while other packages (e.g. mongodb-org-server waiting for libssl1.0.0) already have unmet dependencies.
+      if DEBIAN_FRONTEND='noninteractive' "$(which dpkg)" --force-confdef --force-confold -i "$libssl_temp" &>> "${eus_dir}/logs/libssl.log"; then
+        echo -e "${GREEN}#${RESET} Successfully installed libssl! \\n"
+        libssl_install_success="true"
+        break
+      elif { check_dpkg_lock; "${EUS_APT_ENV[@]}" env DEBIAN_FRONTEND='noninteractive' apt-get -y "${apt_downgrade_option[@]}" "${apt_options[@]}" -o Dpkg::Options::='--force-confdef' -o Dpkg::Options::='--force-confold' install "$libssl_temp" &>> "${eus_dir}/logs/libssl.log"; }; then
         echo -e "${GREEN}#${RESET} Successfully installed libssl! \\n"
         libssl_install_success="true"
         break
@@ -6015,12 +6064,18 @@ libssl_installation() {
         get_apt_options
       fi
     else
-      abort_reason="Failed to download libssl."
-      abort
+      echo -e "$(date +%F-%T.%6N) | Failed to download ${libssl_package}..." &>> "${eus_dir}/logs/libssl.log"
+      rm --force "$libssl_temp" &> /dev/null
+      libssl_download_failed="true"
     fi
-  done < <(curl "${curl_argument[@]}" "${libssl_repo_url}/pool/main/o/${libssl_url_arg}/?C=M;O=D" | grep -Eaio "${libssl_grep_arg}" | cut -d'"' -f1)
+  done < <(libssl_package_urls)
   if [[ "${libssl_package_empty}" != 'false' ]]; then
-    curl "${curl_argument[@]}" "${libssl_repo_url}/pool/main/o/${libssl_url_arg}/?C=M;O=D" &> /tmp/EUS/libssl.html
+    if [[ -n "${libssl_package_name}" ]]; then
+      libssl_set_archive_bases
+      curl "${curl_argument[@]}" --head "${libssl_archive_base}/dists/${libssl_index_suites%% *}/main/binary-${architecture}/Packages.xz" &> /tmp/EUS/libssl.html
+    else
+      curl "${curl_argument[@]}" "${libssl_repo_url}/pool/main/o/${libssl_url_arg}/?C=M;O=D" &> /tmp/EUS/libssl.html
+    fi
     if ! [[ -s "${eus_dir}/logs/libssl-failure-debug-info.json" ]] || ! jq empty "${eus_dir}/logs/libssl-failure-debug-info.json"; then
       libssl_json_time="$(date +%F-%T.%6N)"
       if [[ "$(dpkg-query --showformat='${version}' --show jq 2> /dev/null | sed -e 's/.*://' -e 's/-.*//g' -e 's/[^0-9.]//g' -e 's/\.//g' | sort -V | tail -n1)" -ge "16" ]]; then
@@ -6065,6 +6120,7 @@ libssl_installation() {
     abort_reason="Failed to locate any libssl packages for version ${libssl_version}."
     abort
   fi
+  if [[ "${libssl_install_success}" != 'true' && "${libssl_download_failed}" == 'true' && "${libssl_install_failed_message}" != 'true' ]]; then abort_reason="Failed to download libssl."; abort; fi
   if [[ "${libssl_install_success}" != 'true' ]]; then apt-cache policy libc6 libssl3 &>> "${eus_dir}/logs/libssl.log"; abort_reason="Failed to install libssl."; abort; fi
   rm --force "$libssl_temp" 2> /dev/null
 }
@@ -6113,7 +6169,7 @@ libssl_installation_check() {
       required_libssl_version="libssl1.0.0"
     fi
   fi
-  unset libssl_install_required
+  unset libssl_install_required libssl_package_name libssl_index_suites libssl_download_failed libssl_install_failed_message
   if [[ "${required_libssl_version}" == 'libssl3' ]]; then
     libssl_version="3.0.0"
     libssl_url_arg="openssl"
@@ -6220,6 +6276,8 @@ libssl_installation_check() {
     libssl_version="1.0.2"
     libssl_url_arg="openssl1.0"
     libssl_grep_arg="libssl1.0.*${architecture}.deb"
+    libssl_package_name="libssl1.0.0"
+    libssl_index_suites="bionic-updates bionic-security bionic xenial-updates xenial-security xenial"
     if ! "$(which dpkg)" -l libssl1.0.0 2> /dev/null | awk '{print $1}' | grep -iq "^ii\\|^hi\\|^ri\\|^pi\\|^ui"; then
       libssl_install_required="true"
     elif [[ "$(dpkg-query --showformat='${Version}' --show libssl1.0.0 2> /dev/null | sed -e 's/.*://' -e 's/-.*//g' -e 's/[^0-9.]//g' -e 's/\.//g')" -lt "${libssl_version//./}" ]]; then
@@ -6234,7 +6292,7 @@ libssl_installation_check() {
     echo -e "$(date +%F-%T.%6N) | ${mongodb_package_libssl} doesn't appear to required libssl..." &>> "${eus_dir}/logs/libssl-dynamic-failure.log"
   fi
   if [[ "${libssl_install_required}" == 'true' ]]; then libssl_installation; fi
-  unset required_libssl_version
+  unset required_libssl_version libssl_package_name libssl_index_suites
 }
 
 ###################################################################################################################################################################################################
@@ -12156,37 +12214,152 @@ get_inactive_epoch() {
   date -d "${ts}" +%s 2>/dev/null || echo "0"
 }
 
+get_unit_timestamp_epoch() {
+  local svc="${1}" property="${2}" ts
+  ts="$(systemctl show "${svc}" --property="${property}" --value 2>/dev/null)"
+  if [[ -z "${ts}" || "${ts}" == "0" ]]; then echo "0"; return; fi
+  date -d "${ts}" +%s 2>/dev/null || echo "0"
+}
+
+get_unit_last_run_seconds() {
+  local svc="${1}" enter_epoch exit_epoch
+  enter_epoch="$(get_unit_timestamp_epoch "${svc}" ActiveEnterTimestamp)"
+  exit_epoch="$(get_unit_timestamp_epoch "${svc}" ActiveExitTimestamp)"
+  if [[ "${exit_epoch}" -gt "${enter_epoch}" && "${enter_epoch}" -gt 0 ]]; then echo "$(( exit_epoch - enter_epoch ))"; else echo "0"; fi
+}
+
+choose_start_service() {
+  local crash_seconds="10" uos_enabled="true" unifi_enabled="true" uos_state unifi_state uos_run unifi_run uos_exit unifi_exit
+  if [[ "$(systemctl is-enabled uosserver.service 2>/dev/null)" =~ ^(disabled|masked)$ ]]; then uos_enabled="false"; fi
+  if [[ "$(systemctl is-enabled unifi.service 2>/dev/null)" =~ ^(disabled|masked)$ ]]; then unifi_enabled="false"; fi
+  uos_state="$(systemctl is-active uosserver.service 2>/dev/null)"
+  unifi_state="$(systemctl is-active unifi.service 2>/dev/null)"
+  uos_run="$(get_unit_last_run_seconds uosserver.service)"
+  unifi_run="$(get_unit_last_run_seconds unifi.service)"
+  uos_exit="$(get_unit_timestamp_epoch uosserver.service ActiveExitTimestamp)"
+  unifi_exit="$(get_unit_timestamp_epoch unifi.service ActiveExitTimestamp)"
+  local uos_result unifi_result
+  uos_result="$(systemctl show uosserver.service --property=Result --value 2>/dev/null)"
+  unifi_result="$(systemctl show unifi.service --property=Result --value 2>/dev/null)"
+  echo -e "$(date +%F-%T.%6N) | uosserver: enabled=\"${uos_enabled}\", state=\"${uos_state}\", last_run=\"${uos_run}s\", active_exit_epoch=\"${uos_exit}\" | unifi: enabled=\"${unifi_enabled}\", state=\"${unifi_state}\", last_run=\"${unifi_run}s\", active_exit_epoch=\"${unifi_exit}\"" &>> "${eus_dir}/logs/try-start-application.log"
+  if [[ "${uos_enabled}" != "${unifi_enabled}" ]]; then
+    if [[ "${uos_enabled}" == 'true' ]]; then start_service="uosserver"; else start_service="unifi"; fi
+    choose_start_service_reason="only ${start_service} is enabled"
+  elif [[ "${uos_state}" == 'failed' && "${unifi_state}" != 'failed' ]]; then
+    start_service="unifi"; choose_start_service_reason="uosserver is in failed state"
+  elif [[ "${unifi_state}" == 'failed' && "${uos_state}" != 'failed' ]]; then
+    start_service="uosserver"; choose_start_service_reason="unifi is in failed state"
+  elif [[ "${uos_run}" -lt "${crash_seconds}" && "${unifi_run}" -ge "${crash_seconds}" && "${uos_result}" != 'success' ]]; then
+    start_service="unifi"; choose_start_service_reason="uosserver last ran ${uos_run}s (<${crash_seconds}s, looks like a crash), unifi ran ${unifi_run}s"
+  elif [[ "${unifi_run}" -lt "${crash_seconds}" && "${uos_run}" -ge "${crash_seconds}" && "${unifi_result}" != 'success' ]]; then
+    start_service="uosserver"; choose_start_service_reason="unifi last ran ${unifi_run}s (<${crash_seconds}s, looks like a crash), uosserver ran ${uos_run}s"
+  elif [[ "${unifi_exit}" -gt "${uos_exit}" ]]; then
+    start_service="unifi"; choose_start_service_reason="unifi was active more recently"
+  else
+    start_service="uosserver"; choose_start_service_reason="uosserver was active more recently, or tied (uosserver is preferred)"
+  fi
+  echo -e "$(date +%F-%T.%6N) | start_service=\"${start_service}\" because ${choose_start_service_reason}" &>> "${eus_dir}/logs/try-start-application.log"
+}
+
+unifi_network_application_running() {
+  # systemd is not the only source of truth (the application can run while unifi.service reports inactive), so check the process as well.
+  if [[ "$(systemctl is-active unifi.service 2>/dev/null)" =~ ^(active|activating|reloading)$ ]]; then return 0; fi
+  local pid host_ns
+  host_ns="$(readlink /proc/self/ns/pid 2>/dev/null)"
+  for pid in $(pgrep -f '/usr/lib/unifi/lib/ace\.jar' 2>/dev/null); do
+    # ignore ace.jar processes in another PID namespace (the UniFi OS Server container runs its own copy)
+    [[ "$(readlink "/proc/${pid}/ns/pid" 2>/dev/null)" == "${host_ns}" ]] && return 0
+  done
+  return 1
+}
+
+uosserver_running() {
+  [[ "$(systemctl is-active uosserver.service 2>/dev/null)" =~ ^(active|activating|reloading)$ ]]
+}
+
+stop_unifi_network_application() {
+  local waited="0"
+  echo -e "${GRAY_R}#${RESET} Stopping the UniFi Network Application..."
+  echo -e "$(date +%F-%T.%6N) | Stopping unifi.service..." &>> "${eus_dir}/logs/try-start-application.log"
+  systemctl stop unifi.service &>> "${eus_dir}/logs/try-start-application.log"
+  while unifi_network_application_running && [[ "${waited}" -lt 90 ]]; do sleep 3; waited="$(( waited + 3 ))"; done
+  if unifi_network_application_running; then
+    echo -e "$(date +%F-%T.%6N) | The UniFi Network Application was still running after ${waited} seconds..." &>> "${eus_dir}/logs/try-start-application.log"
+    echo -e "${RED}#${RESET} Failed to stop the UniFi Network Application... \\n"
+    return 1
+  fi
+  echo -e "$(date +%F-%T.%6N) | The UniFi Network Application stopped after ${waited} seconds." &>> "${eus_dir}/logs/try-start-application.log"
+  echo -e "${GREEN}#${RESET} Successfully stopped the UniFi Network Application! \\n"
+  return 0
+}
+
 try_start_application() {
-  local start_service=""
-  if systemctl cat uosserver.service &>/dev/null && systemctl cat unifi.service &>/dev/null; then
-    local uos_epoch unifi_epoch
-    uos_epoch="$(get_inactive_epoch uosserver.service)"
-    unifi_epoch="$(get_inactive_epoch unifi.service)"
-    if [[ "${uos_epoch}" -ge "${unifi_epoch}" ]]; then
-      start_service="uosserver"
-    else
-      start_service="unifi"
+  local start_service="" yes_no="" waited="0" u=""
+  echo -e "\\n------- $(date +%F-%T.%6N) -------" &>> "${eus_dir}/logs/try-start-application.log"
+  for u in uosserver unifi; do
+    if [[ "$(systemctl is-active "${u}".service 2>/dev/null)" =~ ^(activating|deactivating)$ ]]; then
+      echo -e "${GRAY_R}#${RESET} ${u}.service is still starting or stopping, waiting for it to settle (max 150 seconds)..."
+      echo -e "$(date +%F-%T.%6N) | Waiting for ${u}.service to settle (state: \"$(systemctl is-active "${u}".service 2>/dev/null)\")..." &>> "${eus_dir}/logs/try-start-application.log"
+      while [[ "$(systemctl is-active "${u}".service 2>/dev/null)" =~ ^(activating|deactivating)$ && "${waited}" -lt 150 ]]; do sleep 3; waited="$(( waited + 3 ))"; done
+      echo -e "$(date +%F-%T.%6N) | ${u}.service state after waiting ${waited} seconds: \"$(systemctl is-active "${u}".service 2>/dev/null)\"" &>> "${eus_dir}/logs/try-start-application.log"
+      echo -e "${GRAY_R}#${RESET} ${u}.service is now \"$(systemctl is-active "${u}".service 2>/dev/null)\" (waited ${waited} seconds). \n"
     fi
+  done
+  if systemctl cat uosserver.service &>/dev/null && systemctl cat unifi.service &>/dev/null; then
+    choose_start_service
   elif systemctl cat uosserver.service &>/dev/null; then
     start_service="uosserver"
   elif systemctl cat unifi.service &>/dev/null; then
     start_service="unifi"
   fi
+  echo -e "$(date +%F-%T.%6N) | start_service=\"${start_service}\", unifi running: \"$(unifi_network_application_running && echo true || echo false)\", uosserver running: \"$(uosserver_running && echo true || echo false)\", script_option_skip=\"${script_option_skip}\"" &>> "${eus_dir}/logs/try-start-application.log"
   case "${start_service}" in
     uosserver)
+      if unifi_network_application_running; then
+        echo -e "${YELLOW}#${RESET} The UniFi Network Application appears to be running already..."
+        echo -e "${YELLOW}#${RESET} The UniFi OS Server uses overlapping ports, which means that the"
+        echo -e "${YELLOW}#${RESET} UniFi Network Application has to be stopped in order to start the UniFi OS Server\\n"
+        while true; do
+          if [[ "${script_option_skip}" != 'true' ]]; then
+            read -rp $'\033[39m#\033[0m Do you want to stop the UniFi Network Application and start the UniFi OS Server? (y/N) ' yes_no
+          else
+            yes_no="y"
+            echo -e "${GRAY_R}#${RESET} Skip option used, preferring the UniFi OS Server over the UniFi Network Application... \\n"
+          fi
+          case "${yes_no}" in
+            [Yy]*)
+              echo -e "$(date +%F-%T.%6N) | Stopping the UniFi Network Application in favor of the UniFi OS Server (answer: \"${yes_no}\")." &>> "${eus_dir}/logs/try-start-application.log"
+              if ! stop_unifi_network_application; then
+                echo -e "$(date +%F-%T.%6N) | Not starting the UniFi OS Server, the UniFi Network Application couldn't be stopped." &>> "${eus_dir}/logs/try-start-application.log"
+                echo -e "${RED}#${RESET} Not starting the UniFi OS Server, as both can't run at the same time... \\n"
+                return
+              fi
+              break;;
+            [Nn]*|"")
+              echo -e "$(date +%F-%T.%6N) | Keeping the UniFi Network Application running, not starting the UniFi OS Server (answer: \"${yes_no}\")." &>> "${eus_dir}/logs/try-start-application.log"
+              echo -e "${GRAY_R}#${RESET} Leaving the UniFi Network Application running, not starting the UniFi OS Server... \\n"
+              return;;
+            *) echo -e "\\n${RED}#${RESET} Invalid input, please answer Yes or No (y/n)...\\n"; sleep 3;;
+          esac
+        done
+      fi
       echo -e "${GRAY_R}#${RESET} The UniFi OS Server does not appear to be running... Trying to start it..."
-      if systemctl start uosserver.service &>/dev/null; then
+      systemctl reset-failed uosserver.service &>> "${eus_dir}/logs/try-start-application.log"
+      if systemctl start uosserver.service &>> "${eus_dir}/logs/try-start-application.log"; then
         echo -e "${GREEN}#${RESET} Successfully started the UniFi OS Server! \\n"; sleep 3
       fi
-      if ! systemctl is-active -q uosserver.service; then not_running_proceed uosserver; fi
-      ;;
+      if ! systemctl is-active -q uosserver.service; then not_running_proceed uosserver; fi;;
     unifi)
+      if uosserver_running; then
+        echo -e "$(date +%F-%T.%6N) | The UniFi OS Server is running, not starting the UniFi Network Application." &>> "${eus_dir}/logs/try-start-application.log"
+        echo -e "${YELLOW}#${RESET} The UniFi OS Server is running, not starting the UniFi Network Application as both can't run at the same time... \\n"
+        return
+      fi
       echo -e "${GRAY_R}#${RESET} The UniFi Network Application does not appear to be running... Trying to start it..."
-      if systemctl start unifi &>/dev/null; then
+      if systemctl start unifi &>> "${eus_dir}/logs/try-start-application.log"; then
         echo -e "${GREEN}#${RESET} Successfully started the UniFi Network Application! \\n"; sleep 3
       fi
-      if ! systemctl is-active -q unifi; then not_running_proceed unifi; fi
-      ;;
+      if ! systemctl is-active -q unifi; then not_running_proceed unifi; fi;;
   esac
 }
 
@@ -12389,7 +12562,10 @@ build_menu() {
       seen["${key}"]=1
     fi
   }
+  echo -e "\n------- $(date +%F-%T.%6N) -------" &>> "${eus_dir}/logs/build-menu.log"
+  echo -e "$(date +%F-%T.%6N) | unifi_core_system=\"${unifi_core_system}\"" &>> "${eus_dir}/logs/build-menu.log"
   if [[ "${unifi_core_system}" == "true" ]]; then
+    echo -e "$(date +%F-%T.%6N) | UniFi OS console detected, building the console menu..." &>> "${eus_dir}/logs/build-menu.log"
     add_menu_item "Update the UniFi Network Application|perform_application_upgrade=true"
     add_menu_item "Update UniFi Devices|only_run_unifi_devices_upgrade"
     add_menu_item "Update the UniFi Network Application and UniFi Devices|perform_application_upgrade=true; run_unifi_devices_upgrade"
@@ -12397,7 +12573,48 @@ build_menu() {
     add_menu_item "Get UniFi Network Application Statistics|application_statistics"
     add_menu_item "Cancel Script|cancel_script"
   else
+    local network_installed="false" network_enabled="false" uos_installed="false" uos_enabled="false" show_network="false" show_uos="false" unifi_enabled_state uos_enabled_state network_running uos_running
     if "$(which dpkg)" -l unifi 2>/dev/null | awk '{print $1}' | grep -iqE "^ii|^hi"; then
+      network_installed="true"
+      unifi_enabled_state="$(systemctl is-enabled unifi 2>/dev/null)"
+      if ! [[ "${unifi_enabled_state}" =~ ^(disabled|masked)$ ]]; then network_enabled="true"; fi
+      echo -e "$(date +%F-%T.%6N) | dpkg reports the unifi package as installed, systemctl is-enabled unifi returned \"${unifi_enabled_state}\" (is-active: \"$(systemctl is-active unifi 2>/dev/null)\"), network_enabled=\"${network_enabled}\"" &>> "${eus_dir}/logs/build-menu.log"
+    else
+      echo -e "$(date +%F-%T.%6N) | dpkg doesn't report the unifi package as installed (\"$("$(which dpkg)" -l unifi 2>&1 | awk '/unifi/ {print $1}' | head -n1)\")" &>> "${eus_dir}/logs/build-menu.log"
+    fi
+    if systemctl list-unit-files uosserver.service 2>/dev/null | grep -q 'enabled\|disabled'; then
+      uos_installed="true"
+      uos_enabled_state="$(systemctl is-enabled uosserver 2>/dev/null)"
+      if ! [[ "${uos_enabled_state}" =~ ^(disabled|masked)$ ]]; then uos_enabled="true"; fi
+      echo -e "$(date +%F-%T.%6N) | uosserver.service unit file found, systemctl is-enabled uosserver returned \"${uos_enabled_state}\" (is-active: \"$(systemctl is-active uosserver 2>/dev/null)\"), uos_enabled=\"${uos_enabled}\"" &>> "${eus_dir}/logs/build-menu.log"
+    else
+      echo -e "$(date +%F-%T.%6N) | uosserver.service unit file not found" &>> "${eus_dir}/logs/build-menu.log"
+    fi
+    show_network="${network_installed}"
+    show_uos="${uos_installed}"
+    if [[ "${network_installed}" == 'true' && "${network_enabled}" == 'false' && "${uos_enabled}" == 'true' ]]; then
+      show_network="false"
+      echo -e "$(date +%F-%T.%6N) | Network application installed but disabled while UniFi OS Server is enabled, hiding the Network application options..." &>> "${eus_dir}/logs/build-menu.log"
+    elif [[ "${uos_installed}" == 'true' && "${uos_enabled}" == 'false' && "${network_enabled}" == 'true' ]]; then
+      show_uos="false"
+      echo -e "$(date +%F-%T.%6N) | UniFi OS Server installed but disabled while the Network application is enabled, hiding the UniFi OS Server options..." &>> "${eus_dir}/logs/build-menu.log"
+    fi
+    # Both enabled: they can't run at the same time, so when exactly one of them is running, only offer that one.
+    if [[ "${show_network}" == 'true' && "${show_uos}" == 'true' ]]; then
+      network_running="false"; uos_running="false"
+      if unifi_network_application_running; then network_running="true"; fi
+      if uosserver_running; then uos_running="true"; fi
+      echo -e "$(date +%F-%T.%6N) | Both sides are enabled, network_running=\"${network_running}\", uos_running=\"${uos_running}\"" &>> "${eus_dir}/logs/build-menu.log"
+      if [[ "${network_running}" == 'true' && "${uos_running}" == 'false' ]]; then
+        show_uos="false"
+        echo -e "$(date +%F-%T.%6N) | Only the UniFi Network Application is running, hiding the UniFi OS Server options..." &>> "${eus_dir}/logs/build-menu.log"
+      elif [[ "${uos_running}" == 'true' && "${network_running}" == 'false' ]]; then
+        show_network="false"
+        echo -e "$(date +%F-%T.%6N) | Only the UniFi OS Server is running, hiding the Network application options..." &>> "${eus_dir}/logs/build-menu.log"
+      fi
+    fi
+    echo -e "$(date +%F-%T.%6N) | network_installed=\"${network_installed}\", network_enabled=\"${network_enabled}\", uos_installed=\"${uos_installed}\", uos_enabled=\"${uos_enabled}\" -> show_network=\"${show_network}\", show_uos=\"${show_uos}\"" &>> "${eus_dir}/logs/build-menu.log"
+    if [[ "${show_network}" == 'true' ]]; then
       network_server_host="true"
       add_menu_item "Update the UniFi Network Application|perform_application_upgrade=true"
       add_menu_item "Update UniFi Devices|only_run_unifi_devices_upgrade"
@@ -12406,16 +12623,21 @@ build_menu() {
       add_menu_item "Archive/Delete UniFi Network Application events, alarms and alerts|alert_event_option"
       add_menu_item "Get UniFi Network Application Statistics|application_statistics"
     fi
-    if systemctl list-unit-files uosserver.service 2>/dev/null | grep -q 'enabled\|disabled'; then
+    if [[ "${show_uos}" == 'true' ]]; then
       network_server_host="false"
       add_menu_item "Update the UniFi OS Server|perform_uos_upgrade=true"
       add_menu_item "Update the Operating System|os_upgrade"
     fi
-    if supports_mongo_upgrade; then
+    if [[ "${show_network}" == 'true' ]] && supports_mongo_upgrade; then
       add_menu_item "MongoDB upgrade to ${mongo_version_max_with_dot}|mongodb_upgrade"
+      echo -e "$(date +%F-%T.%6N) | MongoDB upgrade to ${mongo_version_max_with_dot} is supported, adding it to the menu..." &>> "${eus_dir}/logs/build-menu.log"
+    else
+      echo -e "$(date +%F-%T.%6N) | MongoDB upgrade not added to the menu (show_network=\"${show_network}\", mongodb_upgrade_supported=\"${mongodb_upgrade_supported}\", mongo_version_max=\"${mongo_version_max}\", mongodb_org_v=\"${mongodb_org_v}\")" &>> "${eus_dir}/logs/build-menu.log"
     fi
     add_menu_item "Cancel Script|cancel_script"
+    echo -e "$(date +%F-%T.%6N) | network_server_host=\"${network_server_host}\"" &>> "${eus_dir}/logs/build-menu.log"
   fi
+  echo -e "$(date +%F-%T.%6N) | Menu built with ${#MENU_ITEMS[@]} items: $(printf '%s; ' "${MENU_ITEMS[@]%%|*}")" &>> "${eus_dir}/logs/build-menu.log"
 }
 
 print_menu() {
