@@ -77,7 +77,7 @@
 
 # Script                | UniFi Network/OS Easy Installation Script
 # Version               | 9.0.2
-# Script Version        | 9.2.6
+# Script Version        | 9.2.7
 # Application version   | 8.5.6
 # Debian Repo version   | 8.5.6-27036-1
 # UOS Server version    | 5.1.42
@@ -2219,14 +2219,18 @@ cleanup_conflicting_repositories() {
             elif [[ "${file_with_conflict}" == *".list" ]]; then
               # Handle regular format
               if awk -v source="${conflicting_source}" -v key1="${key1}" -v key2="${key2}" '
-                !/^#/ && $0 ~ source && ($0 ~ key1 || $0 ~ key2) {
+                !/^#/ && $0 ~ source && (($0 ~ key1) || (key2 != "" && $0 ~ key2)) {
                   print "#" $0;
                   next
                 } 
                 1' "${file_with_conflict}" &> tmpfile; then mv tmpfile "${file_with_conflict}" &> /dev/null; cleanup_conflicting_repositories_changes_made="true"; fi
             fi
             echo -e "$(date +%F-%T.%6N) | awk command executed for ${file_with_conflict}" &>> "${eus_dir}/logs/signed-by-repository-conflict.log"
-          done < <(grep -sl "^deb.*${conflicting_source}\\|^URIs: .*${conflicting_source}" /etc/apt/sources.list /etc/apt/sources.list.d/* /etc/apt/sources.list.d/*.sources | awk '!NF || !seen[$0]++')
+          done < <(
+            # Prefer the script's own repository files so user/distribution entries are not disabled.
+            conflict_files="$(grep -sl "^deb.*${conflicting_source}\\|^URIs: .*${conflicting_source}" /etc/apt/sources.list.d/glennr-install-script* 2> /dev/null)"
+            if [[ -z "${conflict_files}" ]]; then conflict_files="$(grep -sl "^deb.*${conflicting_source}\\|^URIs: .*${conflicting_source}" /etc/apt/sources.list /etc/apt/sources.list.d/* /etc/apt/sources.list.d/*.sources)"; fi
+            echo "${conflict_files}" | awk '!NF || !seen[$0]++')
           break
         fi
       done < "${logfile}"
@@ -3478,9 +3482,27 @@ unset_section_variables() {
   unset section_enabled
 }
 
+# deb822 helper: every requested component must be listed (order/extra components do not matter).
+repo_components_in_list() {
+  local available=" $1 " component
+  for component in ${repo_component}; do
+    [[ "${available}" == *" ${component} "* ]] || return 1
+  done
+  return 0
+}
+
+repo_already_present() {
+  local component host
+  host="$(echo "${repo_url}" | sed -e 's/https\:\/\///g' -e 's/http\:\/\///g')"
+  for component in ${repo_component}; do
+    grep -sqE "^deb .*https?://${host}${repo_url_arguments}/? ${repo_codename}${repo_codename_argument} (.* )?${component}( |$)" /etc/apt/sources.list /etc/apt/sources.list.d/*.list 2> /dev/null || return 1
+  done
+  return 0
+}
+
 add_repositories() {
   # Check if repository is already added
-  if grep -sq "^deb .*http\?s\?://$(echo "${repo_url}" | sed -e 's/https\:\/\///g' -e 's/http\:\/\///g')${repo_url_arguments}\?/\? ${repo_codename}${repo_codename_argument} ${repo_component}" /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; then
+  if repo_already_present || grep -sq "^deb .*http\?s\?://$(echo "${repo_url}" | sed -e 's/https\:\/\///g' -e 's/http\:\/\///g')${repo_url_arguments}\?/\? ${repo_codename}${repo_codename_argument} ${repo_component}" /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; then
     echo -e "$(date +%F-%T.%6N) | \"${repo_url}${repo_url_arguments} ${repo_codename}${repo_codename_argument} ${repo_component}\" was found, not adding to repository lists. $(grep -srIl "^deb .*http\?s\?://$(echo "${repo_url}" | sed -e 's/https\:\/\///g' -e 's/http\:\/\///g')${repo_url_arguments}\?/\? ${repo_codename}${repo_codename_argument} ${repo_component}" /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources)..." &>> "${eus_dir}/logs/already-found-repository.log"
     unset_add_repositories_variables
     return  # Repository already added, exit function
@@ -3491,13 +3513,16 @@ add_repositories() {
       while IFS= read -r line || [[ -n "${line}" ]]; do
         if [[ -z "${line}" || "${last_line_repository_file}" == "${line}" ]]; then
           if [[ -n "$section" ]]; then
+            # Ignore commented-out lines so disabled blocks are not treated as enabled repositories.
+            section="$(grep -v '^[[:space:]]*#' <<< "${section}")"
+            if [[ -z "${section//[[:space:]]/}" ]]; then unset section; continue; fi
             section_types="$(grep -oPm1 'Types: \K.*' <<< "$section")"
             section_url="$(grep -oPm1 'URIs: \K.*' <<< "$section" | grep -i "http\?s\?://$(echo "${repo_url}" | sed -e 's/https\:\/\///g' -e 's/http\:\/\///g')${repo_url_arguments}\?/\?")"
             section_suites="$(grep -oPm1 'Suites: \K.*' <<< "$section")"
             section_components="$(grep -oPm1 'Components: \K.*' <<< "$section")"
             section_enabled="$(grep -oPm1 'Enabled: \K.*' <<< "$section")"
             if [[ -z "${section_enabled}" ]]; then section_enabled="yes"; fi
-            if [[ -n "${section_url}" && "${section_enabled}" == 'yes' && "${section_types}" == *"deb"* && "${section_suites}" == "${repo_codename}${repo_codename_argument}" && "${section_components}" == *"${repo_component_trimmed}"* ]]; then
+            if [[ -n "${section_url}" && "${section_enabled}" == 'yes' && "${section_types}" == *"deb"* && " ${section_suites} " == *" ${repo_codename}${repo_codename_argument} "* ]] && repo_components_in_list "${section_components}"; then
               echo -e "$(date +%F-%T.%6N) | URIs: $section_url Types: $section_types Suites: $section_suites Components: $section_components was found, not adding to repository lists..." &>> "${eus_dir}/logs/already-found-repository.log"
               unset_add_repositories_variables
               unset_section_variables
@@ -6932,6 +6957,8 @@ openjdk_java() {
     fi
     add_repositories
     repo_component="main"
+    unset repo_codename_argument
+    get_repo_url
     add_repositories
   elif [[ "${os_codename}" == "jessie" ]]; then
     check_dpkg_lock

@@ -11,6 +11,16 @@
 #                                                                                                                                                                                                 #
 ###################################################################################################################################################################################################
 
+ |  UniFi Easy Update Script  |  Version 10.8.2
+  
+ - Improved repository handling on distributions that ship their own Ubuntu/Debian sources (e.g. Linux Mint).
+ - Improved detection of already configured repositories, including deb822 (.sources) files with multiple suites and components.
+ - Improved handling of conflicting repository (Signed-By) entries, the script now only disables its own entries.
+ - Improved the OpenJDK repository setup on Ubuntu.
+ - Fixed an issue where commented-out repositories were treated as enabled, which could prevent required packages such as jsvc from being installed.
+
+ ####
+
  |  UniFi Easy Update Script  |  Version 10.8.1
   
  - Improved UniFi OS/Network Application Server state handling.
