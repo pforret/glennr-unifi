@@ -3,7 +3,7 @@
 # UniFi Network Application Easy Update Script.
 # Script          | UniFi Network Easy Update Script
 # Version         | 9.9.9
-# Script Version  | 10.8.2
+# Script Version  | 10.8.3
 # Author          | Glenn Rietveld
 # Email           | glennrietveld8@hotmail.nl
 # Website         | https://GlennR.nl
@@ -1267,6 +1267,19 @@ support_file() {
       fi
     } &>> "${support_dir}/uosserver-details"
   fi
+  {
+    echo -e "-----( sysctl kernel.apparmor_restrict_unprivileged_userns user.max_user_namespaces )----- \n"
+    sysctl kernel.apparmor_restrict_unprivileged_userns user.max_user_namespaces 2>&1
+    echo -e "\n-----( systemctl status apparmor --no-pager -l )----- \n"
+    systemctl status apparmor --no-pager -l 2>&1
+    echo -e "\n-----( AppArmor profile files: unprivileged_userns / podman )----- \n"
+    for apparmor_profile in /etc/apparmor.d/unprivileged_userns /etc/apparmor.d/podman; do
+      if [[ -e "${apparmor_profile}" ]]; then ls -l "${apparmor_profile}"; else echo "${apparmor_profile} is missing"; fi
+    done
+    if command -v aa-status > /dev/null 2>&1; then echo -e "\n-----( aa-status )----- \n"; aa-status 2>&1; fi
+    echo -e "\n-----( dmesg | grep -iE 'apparmor.*DENIED' | tail -n 50 )----- \n"
+    dmesg 2>&1 | grep -iE 'apparmor.*DENIED' | tail -n 50
+  } &> "${support_dir}/apparmor-details"
   while read -r ood_dir; do
     {
       echo -e "-----( du -sh ${ood_dir} )----- \n" &>> "${support_dir}/no-disk-space-info"
@@ -1584,6 +1597,7 @@ abort_mongodb() {
 }
 
 abort() {
+  uos_server_restore_network_application
   if [[ "${mongodb_upgrade_started_success_value}" == 'true' ]] && [[ -n "$(command -v jq)" && -f "${eus_dir}/db/db.json" ]]; then
     if [[ "$(dpkg-query --showformat='${version}' --show jq 2> /dev/null | sed -e 's/.*://' -e 's/-.*//g' -e 's/[^0-9.]//g' -e 's/\.//g' | sort -V | tail -n1)" -ge "16" ]]; then
       jq '.scripts["'"$script_name"'"].tasks += {"mongodb-upgrade ('"${mongodb_upgrade_date}"')": [.scripts["'"$script_name"'"].tasks["mongodb-upgrade ('"${mongodb_upgrade_date}"')"][0] + {"status":"failed"}]}' "${eus_dir}/db/db.json" > "${eus_dir}/db/db.json.tmp" 2>> "${eus_dir}/logs/eus-database-management.log"
@@ -12289,12 +12303,10 @@ choose_start_service() {
 }
 
 unifi_network_application_running() {
-  # systemd is not the only source of truth (the application can run while unifi.service reports inactive), so check the process as well.
   if [[ "$(systemctl is-active unifi.service 2>/dev/null)" =~ ^(active|activating|reloading)$ ]]; then return 0; fi
   local pid host_ns
   host_ns="$(readlink /proc/self/ns/pid 2>/dev/null)"
   for pid in $(pgrep -f '/usr/lib/unifi/lib/ace\.jar' 2>/dev/null); do
-    # ignore ace.jar processes in another PID namespace (the UniFi OS Server container runs its own copy)
     [[ "$(readlink "/proc/${pid}/ns/pid" 2>/dev/null)" == "${host_ns}" ]] && return 0
   done
   return 1
@@ -12302,6 +12314,122 @@ unifi_network_application_running() {
 
 uosserver_running() {
   [[ "$(systemctl is-active uosserver.service 2>/dev/null)" =~ ^(active|activating|reloading)$ ]]
+}
+
+uosserver_container_state() {
+  local uos_user="uosserver" uos_uid
+  uos_uid="$(id -u "${uos_user}" 2>/dev/null)" || return 0
+  runuser -u "${uos_user}" -- env XDG_RUNTIME_DIR="/run/user/${uos_uid}" podman inspect --format '{{.State.Status}}' uosserver 2>/dev/null
+}
+
+uosserver_healthy() {
+  local container_state
+  if ! uosserver_running; then return 1; fi
+  container_state="$(uosserver_container_state)"
+  if [[ -z "${container_state}" ]]; then return 0; fi
+  [[ "${container_state}" == "running" ]]
+}
+
+wait_for_uosserver_container_running() {
+  local timeout="${1:-120}" waited="0"
+  while [[ "${waited}" -lt "${timeout}" ]]; do
+    if [[ "$(uosserver_container_state)" == "running" ]]; then return 0; fi
+    sleep 3; waited="$(( waited + 3 ))"
+  done
+  return 1
+}
+
+wait_for_uos_server_ports_free() {
+  local timeout="${1:-60}" waited="0" port in_use ports=()
+  # Ports from uos_server_set_variables (the legacy 8443 port is only used by versions below 5.0.7).
+  uos_server_set_variables
+  for port in "${uos_server_web_port}" "${uos_server_http_captive_portal_port}" "${uos_server_https_captive_portal_port}" "${uos_server_captive_portal_redirector_1_port}" "${uos_server_captive_portal_redirector_2_port}" "${uos_server_device_inform_port}" "${uos_server_remote_logger_port}" "${uos_server_stun_port}" "${uos_server_mobile_speedtest_port}" "${uos_server_discovery_1_port}" "${uos_server_discovery_2_port}" "${uos_server_rabbitmq_port}" "${uos_server_identity_hub_port}" "${uos_server_management_wrapper_port}" "${uos_server_device_support_file_port}"; do
+    if [[ -n "${port}" ]]; then ports+=("${port}"); fi
+  done
+  while [[ "${waited}" -lt "${timeout}" ]]; do
+    in_use="false"
+    for port in "${ports[@]}"; do
+      if [[ -n "$(ss -ltun "( sport = :${port} )" 2>/dev/null | awk 'NR>1')" ]]; then in_use="true"; break; fi
+    done
+    if [[ "${in_use}" == 'false' ]]; then return 0; fi
+    sleep 2; waited="$(( waited + 2 ))"
+  done
+  return 1
+}
+
+uos_server_network_application_conflict() {
+  uos_server_restore_unifi="false"
+  local yes_no="" choice="" container_state=""
+  if ! dpkg -s unifi &>/dev/null; then return 0; fi
+  if uosserver_healthy; then
+    echo -e "$(date +%F-%T.%6N) | UniFi OS Server is healthy, no UniFi Network Application conflict handling required." &>> "${eus_dir}/logs/uos-server-unifi-conflict.log"
+    return 0
+  fi
+  if ! unifi_network_application_running; then
+    echo -e "$(date +%F-%T.%6N) | UniFi OS Server isn't healthy, but the UniFi Network Application isn't running." &>> "${eus_dir}/logs/uos-server-unifi-conflict.log"
+    return 0
+  fi
+  container_state="$(uosserver_container_state)"
+  echo -e "$(date +%F-%T.%6N) | UniFi OS Server isn't healthy (unit: \"$(systemctl is-active uosserver.service 2>/dev/null)\", container: \"${container_state:-unknown}\") while the UniFi Network Application is running." &>> "${eus_dir}/logs/uos-server-unifi-conflict.log"
+  header_red
+  echo -e "${YELLOW}#${RESET} The UniFi OS Server isn't running properly (container state: ${container_state:-unknown}), while the UniFi Network Application is running..."
+  echo -e "${YELLOW}#${RESET} Both use overlapping ports and can't run at the same time.\\n"
+  if [[ "${script_option_skip}" == 'true' ]]; then
+    choice="2"
+    echo -e "${GRAY_R}#${RESET} Skip option used, the UniFi Network Application will be started again after the upgrade of the UniFi OS Server... \\n"
+  else
+    echo -e "${WHITE_R}#${RESET} Which one do you want to run?\\n"
+    echo -e "${WHITE_R}1${RESET} | UniFi OS Server ( the UniFi Network Application will be stopped and disabled )"
+    echo -e "${WHITE_R}2${RESET} | UniFi Network Application ( the UniFi OS Server will only be stopped after being upgraded )\\n"
+    while true; do
+      read -rp $'\033[39m#\033[0m Your choice | \033[39m' choice
+      case "${choice}" in
+        1|2) break;;
+        *) echo -e "\\n${RED}#${RESET} Invalid input, please enter 1 or 2...\\n"; sleep 3;;
+      esac
+    done
+  fi
+  echo -e "$(date +%F-%T.%6N) | Choice: \"${choice}\" (1 = UniFi OS Server, 2 = UniFi Network Application, skip: \"${script_option_skip}\")." &>> "${eus_dir}/logs/uos-server-unifi-conflict.log"
+  if ! stop_unifi_network_application; then
+    abort_reason="Failed to stop the UniFi Network Application, which is required to upgrade the UniFi OS Server"
+    abort
+  fi
+  if [[ "${choice}" == '1' ]]; then
+    echo -e "${GRAY_R}#${RESET} Disabling the UniFi Network Application..."
+    if systemctl disable unifi.service &>> "${eus_dir}/logs/uos-server-unifi-conflict.log"; then
+      echo -e "${GREEN}#${RESET} Successfully disabled the UniFi Network Application! \\n"
+    else
+      echo -e "${RED}#${RESET} Failed to disable the UniFi Network Application... \\n"
+    fi
+  else
+    uos_server_restore_unifi="true"
+  fi
+  if [[ "${container_state}" != "running" ]]; then
+    echo -e "${GRAY_R}#${RESET} Restarting the UniFi OS Server..."
+    systemctl reset-failed uosserver.service &>> "${eus_dir}/logs/uos-server-unifi-conflict.log"
+    if systemctl restart uosserver.service &>> "${eus_dir}/logs/uos-server-unifi-conflict.log" && wait_for_uosserver_container_running 120; then
+      echo -e "${GREEN}#${RESET} Successfully restarted the UniFi OS Server! \\n"
+    else
+      echo -e "${YELLOW}#${RESET} The UniFi OS Server container didn't start, continuing with the upgrade anyway... \\n"
+      echo -e "$(date +%F-%T.%6N) | Container state after restart: \"$(uosserver_container_state)\"." &>> "${eus_dir}/logs/uos-server-unifi-conflict.log"
+    fi
+  fi
+}
+
+uos_server_restore_network_application() {
+  if [[ "${uos_server_restore_unifi}" != 'true' ]]; then return 0; fi
+  uos_server_restore_unifi="false"
+  echo -e "${GRAY_R}#${RESET} Stopping the UniFi OS Server and starting the UniFi Network Application again..."
+  echo -e "$(date +%F-%T.%6N) | Restoring the UniFi Network Application." &>> "${eus_dir}/logs/uos-server-unifi-conflict.log"
+  systemctl stop uosserver.service &>> "${eus_dir}/logs/uos-server-unifi-conflict.log"
+  if ! wait_for_uos_server_ports_free 60; then
+    echo -e "$(date +%F-%T.%6N) | Ports were still in use after stopping the UniFi OS Server." &>> "${eus_dir}/logs/uos-server-unifi-conflict.log"
+  fi
+  if systemctl start unifi.service &>> "${eus_dir}/logs/uos-server-unifi-conflict.log"; then
+    echo -e "${GREEN}#${RESET} Successfully started the UniFi Network Application! \\n"
+  else
+    echo -e "${RED}#${RESET} Failed to start the UniFi Network Application... \\n"
+  fi
 }
 
 stop_unifi_network_application() {
@@ -13133,6 +13261,7 @@ uos_server_upgrade_process() {
     fi
   done
   uos_server_set_variables
+  uos_server_network_application_conflict
   uos_server_own_pids=()
   if systemctl is-active --quiet uosserver.service 2>/dev/null; then
     uos_server_service_user="$(systemctl show uosserver.service --property=User --value 2>/dev/null)"
@@ -13261,6 +13390,7 @@ uos_server_upgrade_process() {
     if "${uos_server_file_temp_file}" --non-interactive "${uos_server_install_flags[@]}" &>> "${eus_dir}/logs/uos-server-update.log"; then
       echo -e "${GREEN}#${RESET} Successfully updated UniFi OS Server version ${uos_version} to ${uos_server_version}! \\n"
       sleep 3
+      uos_server_restore_network_application
     else
       abort_reason="Failed to upgrade UniFi OS Server ${uos_version} to ${uos_server_version}."
       abort
@@ -13311,7 +13441,7 @@ run_upgrade_menu_for() {
         "8.5.6-1x29lm155t" "8.6.9-0f45j609pu" "9.0.114-k5dy363g65" "9.1.120-e1aep1zs38"
         "9.2.87-uf39xch68k" "9.3.45-9iw96x349g" "9.4.19-0f76duk082" "9.5.21-6nxxr6v29z"
         "10.0.162-07s9p09k3a" "10.1.89" "10.2.105-2yiwv9j6z9" "10.3.58-2kp7io9bd2"
-        "10.4.57-sdmmd510h6" "10.5.54-z03fnq3ux7"
+        "10.4.57-sdmmd510h6" "10.5.67-y6o74ax798" "10.6.109-6lh5suk17e"
       )
       app_pretty="UniFi Network Application"
       current="${unifi}"

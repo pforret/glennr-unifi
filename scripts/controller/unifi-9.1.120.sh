@@ -77,7 +77,7 @@
 
 # Script                | UniFi Network/OS Easy Installation Script
 # Version               | 9.0.2
-# Script Version        | 9.2.7
+# Script Version        | 9.2.8
 # Application version   | 9.1.120
 # Debian Repo version   | 9.1.120-29197-1
 # UOS Server version    | 5.1.42
@@ -1139,6 +1139,19 @@ support_file() {
       fi
     } &>> "${support_dir}/uosserver-details"
   fi
+  {
+    echo -e "-----( sysctl kernel.apparmor_restrict_unprivileged_userns user.max_user_namespaces )----- \n"
+    sysctl kernel.apparmor_restrict_unprivileged_userns user.max_user_namespaces 2>&1
+    echo -e "\n-----( systemctl status apparmor --no-pager -l )----- \n"
+    systemctl status apparmor --no-pager -l 2>&1
+    echo -e "\n-----( AppArmor profile files: unprivileged_userns / podman )----- \n"
+    for apparmor_profile in /etc/apparmor.d/unprivileged_userns /etc/apparmor.d/podman; do
+      if [[ -e "${apparmor_profile}" ]]; then ls -l "${apparmor_profile}"; else echo "${apparmor_profile} is missing"; fi
+    done
+    if command -v aa-status > /dev/null 2>&1; then echo -e "\n-----( aa-status )----- \n"; aa-status 2>&1; fi
+    echo -e "\n-----( dmesg | grep -iE 'apparmor.*DENIED' | tail -n 50 )----- \n"
+    dmesg 2>&1 | grep -iE 'apparmor.*DENIED' | tail -n 50
+  } &> "${support_dir}/apparmor-details"
   while read -r ood_dir; do
     {
       echo -e "-----( du -sh ${ood_dir} )----- \n" &>> "${support_dir}/no-disk-space-info"
@@ -4833,9 +4846,10 @@ free_disk_space_check() {
   local path="${1}"
   local min_gb="${2}"
   # Get available space in GB (integer)
-  local free_gb
-  free_gb="$(df -BG --output=avail "${path}" | tail -n 1 | sed 's/[[:space:]]//g; s/G//')"
-  if (( free_gb < min_gb )); then
+  local free_bytes
+  # df -BG rounds up (1.7 GB would be reported as 2), so compare real bytes instead.
+  free_bytes="$(df -B1 --output=avail "${path}" | tail -n 1 | sed 's/[[:space:]]//g')"
+  if (( free_bytes < min_gb * 1024 * 1024 * 1024 )); then
     echo -e "$(date +%F-%T.%6N) | ${path} has only $(df -B1 "${path}" | awk 'NR==2{print $4}' | awk '{ split( "B KB MB GB TB PB EB ZB YB" , v ); s=1; while( $1>1024 && s<9 ){ $1/=1024; s++ } printf "%.1f %s", $1, v[s] }') free (needs at least ${min_gb}GB)" &>> "${eus_dir}/logs/free-disk-space-check.log"
     echo -e "${YELLOW}#${RESET} ${path} has only $(df -B1 "${path}" | awk 'NR==2{print $4}' | awk '{ split( "B KB MB GB TB PB EB ZB YB" , v ); s=1; while( $1>1024 && s<9 ){ $1/=1024; s++ } printf "%.1f %s", $1, v[s] }') free (needs at least ${min_gb} GB)"
     cancel_script_without_clearing_error="true"
@@ -9199,6 +9213,37 @@ show_spinner() {
   printf "\r\033[K"
 }
 
+uos_server_userns_test() { su -s /bin/bash uosserver -c 'unshare --user --map-root-user true' &>> "${1}"; }
+
+uos_server_userns_check() {
+  local restrict
+  if ! command -v unshare &> /dev/null || ! id uosserver &> /dev/null; then return 0; fi
+  restrict="$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2> /dev/null)"
+  echo -e "$(date +%F-%T.%6N) | kernel.apparmor_restrict_unprivileged_userns=${restrict:-n/a}" &>> "${eus_dir}/logs/uos-server-userns-check.log"
+  if uos_server_userns_test "${eus_dir}/logs/uos-server-userns-check.log"; then echo -e "$(date +%F-%T.%6N) | User namespace creation OK" &>> "${eus_dir}/logs/uos-server-userns-check.log"; return 0; fi
+  echo -e "${YELLOW}#${RESET} Podman is not allowed to create a user namespace (AppArmor restriction), attempting to fix... \\n"
+  if [[ "${restrict}" == "1" ]]; then
+    systemctl enable --now apparmor &>> "${eus_dir}/logs/uos-server-userns-check.log"
+    if ! [[ -e /etc/apparmor.d/unprivileged_userns ]]; then
+      echo -e "$(date +%F-%T.%6N) | /etc/apparmor.d/unprivileged_userns is missing, reinstalling apparmor..." &>> "${eus_dir}/logs/uos-server-userns-check.log"
+      apt-get install --reinstall -y -o Dpkg::Options::="--force-confmiss" apparmor &>> "${eus_dir}/logs/uos-server-userns-check.log"
+    fi
+    systemctl reload apparmor &>> "${eus_dir}/logs/uos-server-userns-check.log" || apparmor_parser -r /etc/apparmor.d/unprivileged_userns &>> "${eus_dir}/logs/uos-server-userns-check.log"
+    if ! uos_server_userns_test "${eus_dir}/logs/uos-server-userns-check.log"; then
+      echo -e "$(date +%F-%T.%6N) | Still blocked, disabling kernel.apparmor_restrict_unprivileged_userns persistently" &>> "${eus_dir}/logs/uos-server-userns-check.log"
+      echo "kernel.apparmor_restrict_unprivileged_userns = 0" > /etc/sysctl.d/99-uosserver-userns.conf
+      sysctl --system &>> "${eus_dir}/logs/uos-server-userns-check.log"
+    fi
+  fi
+  if uos_server_userns_test "${eus_dir}/logs/uos-server-userns-check.log"; then
+    echo -e "${GREEN}#${RESET} User namespace creation is now allowed! \\n"
+    sleep 2
+  else
+    abort_reason="The uosserver user cannot create a user namespace."
+    abort
+  fi
+}
+
 uos_server_install_process() {
   tmp_dir_candidates=("/tmp" "/var/tmp")
   uos_server_tmp_dir=""
@@ -9292,6 +9337,11 @@ uos_server_install_process() {
       echo -e "${GREEN}#${RESET} Successfully installed UniFi OS Server version ${uos_version}! \n"
       unset unifi_stopped_uos_server_install
     else
+      if grep -qsE 'cannot clone: Permission denied|cannot re-exec process' /var/lib/uosserver/logs/installer.log "${eus_dir}/logs/uos-server-install.log"; then
+        echo -e "${RED}#${RESET} Podman could not create a user namespace, this is usually an AppArmor restriction."
+        echo -e "${RED}#${RESET} Check: dmesg | grep -i userns_create"
+        echo -e "${RED}#${RESET} And: sysctl kernel.apparmor_restrict_unprivileged_userns \n"
+      fi
       abort_reason="Failed to install UniFi OS Server ${uos_version}."
       abort
     fi
@@ -9441,6 +9491,7 @@ while true; do
       uos_server_install_get_variables
       uos_server_logind_dbus_check
       uos_server_user_group_check
+      uos_server_userns_check
       uos_server_install_process
       ufw_ports_check uosserver
       public_install_check uosserver

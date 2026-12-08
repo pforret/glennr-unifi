@@ -11,6 +11,15 @@
 #                                                                                                                                                                                                 #
 ###################################################################################################################################################################################################
 
+ |  UniFi Easy Update Script  |  Version 10.8.3
+  
+ - Improved the UniFi OS Server upgrade when the UniFi Network Application is installed on the same host. 
+   - The script now checks that the container is running and, if it isn't while the UniFi Network Application is, asks which of the two you want to run.
+ - Improved support files.
+ - Fixed an issue where the upgrade failed with "can only kill running containers" because overlapping ports kept the container from starting.
+
+ ####
+
  |  UniFi Easy Update Script  |  Version 10.8.2
   
  - Improved repository handling on distributions that ship their own Ubuntu/Debian sources (e.g. Linux Mint).

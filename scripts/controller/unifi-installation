@@ -11,6 +11,14 @@
 #                                                                                                                                                                                                 #
 ###################################################################################################################################################################################################
 
+ |  UniFi Network Application Installation Script  |  Version 9.2.8
+  
+ - Added a check and automatic fix for AppArmor blocking Podman user namespaces, which made UniFi OS Server installs fail on Ubuntu 26.04.
+ - Improved support files.
+ - Fixed the free disk space check rounding up, which could let installs continue with too little space.
+ 
+ ####
+
  |  UniFi Network Application Installation Script  |  Version 9.2.7
   
  - Improved repository handling on distributions that ship their own Ubuntu/Debian sources (e.g. Linux Mint).
