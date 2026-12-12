@@ -3,7 +3,7 @@
 # UniFi Easy Encrypt script.
 # Script          | UniFi Network Easy Encrypt Script
 # Version         | 3.7.6
-# Script Version  | 3.8.9
+# Script Version  | 3.9.0
 # Author          | Glenn Rietveld
 # Email           | glennrietveld8@hotmail.nl
 # Website         | https://GlennR.nl
@@ -1267,46 +1267,26 @@ check_apt_listbugs() {
 }
 
 validate_http_proxy() {
-  local proxy="$1"
-  if [[ "${proxy}" =~ ^(http|https):// ]]; then
-    local host_port="${proxy#*://}"
-    local host="${host_port%%:*}"
-    local port="${host_port##*:}"
-    if command -v getent >/dev/null 2>&1; then
-      if ! getent hosts "${host}" >/dev/null; then
-        echo -e "$(date +%F-%T.%6N) | Invalid proxy detected: ${proxy} (Unresolvable hostname via getent)" &>> "${eus_dir}/logs/http-proxy.log"
-        return 1
-      fi
-    else
-      if command -v host >/dev/null 2>&1; then
-        if ! host "${host}" >/dev/null 2>&1; then
-          echo -e "$(date +%F-%T.%6N) | Invalid proxy detected: ${proxy} (Unresolvable hostname via host)" &>> "${eus_dir}/logs/http-proxy.log"
-          return 1
-        fi
-      else
-        echo -e "$(date +%F-%T.%6N) | Warning: Neither getent nor host found, skipping hostname validation." &>> "${eus_dir}/logs/http-proxy.log"
-      fi
-    fi
-    if ! [[ "${port}" =~ ^[0-9]+$ ]]; then
-      echo -e "$(date +%F-%T.%6N) | Invalid proxy detected: ${proxy} (Invalid port: ${port})" &>> "${eus_dir}/logs/http-proxy.log"
-      return 1
-    fi
-    if (echo > "/dev/tcp/${host}/${port}") 2>/dev/null; then
-      return 0 # Proxy is valid
-    else
-      echo -e "$(date +%F-%T.%6N) | Invalid proxy detected: ${proxy} (Port unreachable)" &>> "${eus_dir}/logs/http-proxy.log"
-      return 1
-    fi
-  else
-    echo -e "$(date +%F-%T.%6N) | Invalid proxy detected: ${proxy} (Incorrect format)" &>> "${eus_dir}/logs/http-proxy.log"
-    return 1
+  local proxy="$1" host port
+  if ! [[ "${proxy}" =~ ^(https?)://([^/@]+@)?(\[[0-9a-fA-F:]+\]|[^/:@]+)(:([0-9]+))?(/.*)?$ ]]; then
+    echo -e "$(date +%F-%T.%6N) | Invalid proxy detected: ${proxy} (Incorrect format)" &>> "${eus_dir}/logs/http-proxy.log"; return 1
   fi
+  host="${BASH_REMATCH[3]//[\[\]]/}"; port="${BASH_REMATCH[5]}"
+  if ! [[ "${host}" =~ ^[0-9.]+$ || "${host}" == *:* ]]; then   # skip DNS check for IP literals
+    if command -v getent >/dev/null 2>&1 && ! getent hosts "${host}" >/dev/null; then
+      echo -e "$(date +%F-%T.%6N) | Invalid proxy detected: ${proxy} (Unresolvable hostname via getent)" &>> "${eus_dir}/logs/http-proxy.log"; return 1
+    fi
+  fi
+  if [[ -n "${port}" ]] && ! (echo > "/dev/tcp/${host}/${port}") 2>/dev/null; then
+    echo -e "$(date +%F-%T.%6N) | Invalid proxy detected: ${proxy} (Port unreachable)" &>> "${eus_dir}/logs/http-proxy.log"; return 1
+  fi
+  return 0
 }
 
 locate_http_proxy() {
   env_proxies="$(grep -sE '^[^#]*http_proxy|^[^#]*https_proxy' '/etc/environment' 2> /dev/null | awk -F '=' '{print $2}' | tr -d '"')"
   profile_proxies="$(find /etc/profile.d/ -type f -exec sh -c 'grep -E "^[^#]*http_proxy|^[^#]*https_proxy" "$1" | awk -F "=" "{print \$2}" | tr -d "\""' _ {} \;)"
-  apt_proxies="$(grep -siE '^[^#]*proxy' /etc/apt/apt.conf /etc/apt/apt.conf.d/* 2> /dev/null | awk -F '"' '{print $2}')"
+  apt_proxies="$(apt-config dump 2> /dev/null | grep -iE '^Acquire::(http|https)::Proxy(::[^ ]+)? ' | awk -F'"' '{print $2}' | grep -viE '^(DIRECT|)$')"
   wget_proxies="$(grep -sE '^[^#]*http_proxy|^[^#]*https_proxy' '/etc/wgetrc' 2> /dev/null | awk -F '=' '{print $2}' | tr -d '"')"
   http_proxy=""
   unset curl_proxy_arg
@@ -2546,9 +2526,9 @@ script_version_check() {
 }
 if [[ "$(command -v curl)" ]]; then script_version_check; fi
 
-if ! [[ "${os_codename}" =~ (precise|maya|trusty|utopic|vivid|wily|yakkety|zesty|artful|qiana|rebecca|rafaela|rosa|xenial|sarah|serena|sonya|sylvia|bionic|tara|tessa|tina|tricia|cosmic|disco|eoan|focal|groovy|hirsute|impish|jammy|kinetic|lunar|mantic|noble|oracular|plucky|questing|resolute|stonking|wheezy|jessie|stretch|buster|bullseye|bookworm|trixie|forky|unstable) ]] || [[ -z "$(command -v apt)" ]]; then
+if ! [[ "${os_codename}" =~ (precise|maya|trusty|utopic|vivid|wily|yakkety|zesty|artful|qiana|rebecca|rafaela|rosa|xenial|sarah|serena|sonya|sylvia|bionic|tara|tessa|tina|tricia|cosmic|disco|eoan|focal|groovy|hirsute|impish|jammy|kinetic|lunar|mantic|noble|oracular|plucky|questing|resolute|stonking|wheezy|jessie|stretch|buster|bullseye|bookworm|trixie|forky|unstable) ]] || [[ -z "$(command -v apt)" || -z "$(command -v dpkg)" ]]; then
   if [[ -e "/etc/os-release" ]]; then full_os_details="$(sed ':a;N;$!ba;s/\n/\\n/g' /etc/os-release | sed 's/"/\\"/g')"; fi
-  if [[ -z "$(command -v apt)" ]]; then non_apt_based_linux="true"; fi
+  if [[ -z "$(command -v apt)" || -z "$(command -v dpkg)" ]]; then non_apt_based_linux="true"; fi
   unsupported_no_modify="true"
   get_distro
   if [[ "${non_apt_based_linux}" != 'true' ]]; then distro_support_missing_report="$(curl "${curl_argument[@]}" -X POST -H "Content-Type: application/json" -d "{\"distribution\": \"${os_id}\", \"codename\": \"${os_codename}\", \"script-name\": \"${script_name}\", \"script-version\": \"${local_version}\", \"full-os-details\": \"${full_os_details}\"}" https://api.glennr.nl/api/missing-distro-support 2> /dev/null | jq -r '.[]' 2> /dev/null)"; fi
@@ -2925,6 +2905,39 @@ run_apt_get_update_with_sha1_fallback() {
   fi
 }
 
+check_apt_proxy_blocks() {
+  local proxy_code proxy_reason proxy_action proxy_addr proxy_hosts hosts_pattern configured_proxy
+  [[ -s "/tmp/EUS/apt/apt-update.log" ]] || return 0
+  configured_proxy="$(apt-config dump 2> /dev/null | grep -iE '^Acquire::(http|https)::Proxy(::[^ ]+)? ' | awk -F'"' '{print $2}' | grep -viE '^(DIRECT|)$' | head -n1 | sed -E 's#(://)[^/@]*@#\1***@#')"
+  hosts_pattern='^(W|E): Failed to fetch .*'
+  if grep -qiE 'Invalid response from proxy: HTTP/[0-9.]+ [45][0-9]{2}' "/tmp/EUS/apt/apt-update.log"; then
+    proxy_code="$(grep -oiE 'Invalid response from proxy: HTTP/[0-9.]+ [45][0-9]{2}' "/tmp/EUS/apt/apt-update.log" | head -n1 | awk '{print $NF}')"
+    case "${proxy_code}" in
+      407) proxy_reason="requires authentication (HTTP 407)"; proxy_action="Please add valid credentials to your apt proxy configuration and run the script again." ;;
+      403) proxy_reason="denied access (HTTP 403)"; proxy_action="Please ask your network administrator to allow the repositories listed above through the proxy." ;;
+      *)   proxy_reason="returned an error (HTTP ${proxy_code})"; proxy_action="Please check the proxy configuration/logs, or ask your network administrator." ;;
+    esac
+    hosts_pattern='^(W|E): Failed to fetch .*Invalid response from proxy'
+  elif [[ -n "${configured_proxy}" ]] && grep -qiE 'Certificate verification failed|certificate is NOT trusted|certificate issuer is unknown' "/tmp/EUS/apt/apt-update.log"; then
+    proxy_reason="appears to intercept HTTPS and its CA certificate is not trusted by this system"; proxy_action="Please install your proxy's CA certificate on this system, or ask your network administrator."
+  elif [[ -n "${configured_proxy}" ]] && grep -qiE 'Could not connect to|Connection failed|Connection timed out|Could not resolve' "/tmp/EUS/apt/apt-update.log"; then
+    proxy_reason="could not be reached"; proxy_action="Please verify that the proxy is online and reachable from this system."
+  else
+    return 0
+  fi
+  proxy_hosts="$(grep -E "${hosts_pattern}" "/tmp/EUS/apt/apt-update.log" | grep -oE 'https?://[^/ ]+' | awk -F/ '{print $3}' | sort -u | paste -sd ',' - | sed 's/,/, /g')"
+  proxy_addr="$(grep -E 'Invalid response from proxy|Could not connect|Connection (failed|timed out)' "/tmp/EUS/apt/apt-update.log" | grep -oE '\[IP: [^]]+\]' | head -n1 | sed -E 's/^\[IP: (.*) ([0-9]+)\]$/\1:\2/')"
+  if [[ -z "${proxy_addr}" ]]; then proxy_addr="${configured_proxy}"; fi
+  echo -e "$(date +%F-%T.%6N) | Proxy ${proxy_addr:-unknown} ${proxy_reason} | hosts: ${proxy_hosts:-unknown}" &>> "${eus_dir}/logs/http-proxy.log"
+  if [[ "${apt_proxy_notified}" != 'true' ]]; then
+    apt_proxy_notified="true"
+    echo -e "${RED}#${RESET} Your proxy${proxy_addr:+ (${proxy_addr})} ${proxy_reason}!"
+    if [[ -n "${proxy_hosts}" ]]; then echo -e "${YELLOW}#${RESET} Affected repositories: ${proxy_hosts}"; fi
+    echo -e "${YELLOW}#${RESET} Packages from these repositories can't be downloaded, which may cause missing dependencies. ${proxy_action}\\n"
+    sleep 30
+  fi
+}
+
 run_apt_get_update() {
   eus_directory_location="/tmp/EUS"
   eus_create_directories "apt"
@@ -3003,6 +3016,7 @@ run_apt_get_update() {
     "${EUS_APT_ENV[@]}" apt-get update &> /tmp/EUS/apt/apt-update.log
     if "$(which dpkg)" -l dirmngr 2> /dev/null | awk '{print $1}' | grep -iq "^ii\\|^hi\\|^ri\\|^pi\\|^ui"; then if grep -qo 'NO_PUBKEY.*' /tmp/EUS/apt/apt-update.log; then run_apt_get_update; fi; fi
   fi
+  check_apt_proxy_blocks
   check_package_cache_file_corruption
   check_extended_states_corruption
   https_died_unexpectedly_check

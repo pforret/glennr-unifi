@@ -11,6 +11,21 @@
 #                                                                                                                                                                                                 #
 ###################################################################################################################################################################################################
 
+ |  UniFi Easy Update Script  |  Version 10.8.5
+  
+ - Improved the UniFi OS Server upgrade process.
+
+ ####
+
+ |  UniFi Easy Update Script  |  Version 10.8.4
+  
+ - Added messaging when apt-get update detects proxy failures.
+ - Improved the UniFi OS Server update process.
+ - Improved Proxy detection and validation.
+ - Fixed the libssl download on Ubuntu when security.ubuntu.com returns 403.
+
+ ####
+
  |  UniFi Easy Update Script  |  Version 10.8.3
   
  - Improved the UniFi OS Server upgrade when the UniFi Network Application is installed on the same host. 

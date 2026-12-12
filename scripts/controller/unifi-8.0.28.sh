@@ -77,10 +77,10 @@
 
 # Script                | UniFi Network/OS Easy Installation Script
 # Version               | 9.0.2
-# Script Version        | 9.2.8
+# Script Version        | 9.3.0
 # Application version   | 8.0.28
 # Debian Repo version   | 8.0.28-24416-1
-# UOS Server version    | 5.1.42
+# UOS Server version    | 6.0.24
 # Author                | Glenn Rietveld
 # Email                 | glennrietveld8@hotmail.nl
 # Website               | https://GlennR.nl
@@ -626,46 +626,26 @@ check_apt_listbugs() {
 }
 
 validate_http_proxy() {
-  local proxy="$1"
-  if [[ "${proxy}" =~ ^(http|https):// ]]; then
-    local host_port="${proxy#*://}"
-    local host="${host_port%%:*}"
-    local port="${host_port##*:}"
-    if command -v getent >/dev/null 2>&1; then
-      if ! getent hosts "${host}" >/dev/null; then
-        echo -e "$(date +%F-%T.%6N) | Invalid proxy detected: ${proxy} (Unresolvable hostname via getent)" &>> "${eus_dir}/logs/http-proxy.log"
-        return 1
-      fi
-    else
-      if command -v host >/dev/null 2>&1; then
-        if ! host "${host}" >/dev/null 2>&1; then
-          echo -e "$(date +%F-%T.%6N) | Invalid proxy detected: ${proxy} (Unresolvable hostname via host)" &>> "${eus_dir}/logs/http-proxy.log"
-          return 1
-        fi
-      else
-        echo -e "$(date +%F-%T.%6N) | Warning: Neither getent nor host found, skipping hostname validation." &>> "${eus_dir}/logs/http-proxy.log"
-      fi
-    fi
-    if ! [[ "${port}" =~ ^[0-9]+$ ]]; then
-      echo -e "$(date +%F-%T.%6N) | Invalid proxy detected: ${proxy} (Invalid port: ${port})" &>> "${eus_dir}/logs/http-proxy.log"
-      return 1
-    fi
-    if (echo > "/dev/tcp/${host}/${port}") 2>/dev/null; then
-      return 0 # Proxy is valid
-    else
-      echo -e "$(date +%F-%T.%6N) | Invalid proxy detected: ${proxy} (Port unreachable)" &>> "${eus_dir}/logs/http-proxy.log"
-      return 1
-    fi
-  else
-    echo -e "$(date +%F-%T.%6N) | Invalid proxy detected: ${proxy} (Incorrect format)" &>> "${eus_dir}/logs/http-proxy.log"
-    return 1
+  local proxy="$1" host port
+  if ! [[ "${proxy}" =~ ^(https?)://([^/@]+@)?(\[[0-9a-fA-F:]+\]|[^/:@]+)(:([0-9]+))?(/.*)?$ ]]; then
+    echo -e "$(date +%F-%T.%6N) | Invalid proxy detected: ${proxy} (Incorrect format)" &>> "${eus_dir}/logs/http-proxy.log"; return 1
   fi
+  host="${BASH_REMATCH[3]//[\[\]]/}"; port="${BASH_REMATCH[5]}"
+  if ! [[ "${host}" =~ ^[0-9.]+$ || "${host}" == *:* ]]; then   # skip DNS check for IP literals
+    if command -v getent >/dev/null 2>&1 && ! getent hosts "${host}" >/dev/null; then
+      echo -e "$(date +%F-%T.%6N) | Invalid proxy detected: ${proxy} (Unresolvable hostname via getent)" &>> "${eus_dir}/logs/http-proxy.log"; return 1
+    fi
+  fi
+  if [[ -n "${port}" ]] && ! (echo > "/dev/tcp/${host}/${port}") 2>/dev/null; then
+    echo -e "$(date +%F-%T.%6N) | Invalid proxy detected: ${proxy} (Port unreachable)" &>> "${eus_dir}/logs/http-proxy.log"; return 1
+  fi
+  return 0
 }
 
 locate_http_proxy() {
   env_proxies="$(grep -sE '^[^#]*http_proxy|^[^#]*https_proxy' '/etc/environment' 2> /dev/null | awk -F '=' '{print $2}' | tr -d '"')"
   profile_proxies="$(find /etc/profile.d/ -type f -exec sh -c 'grep -E "^[^#]*http_proxy|^[^#]*https_proxy" "$1" | awk -F "=" "{print \$2}" | tr -d "\""' _ {} \;)"
-  apt_proxies="$(grep -siE '^[^#]*proxy' /etc/apt/apt.conf /etc/apt/apt.conf.d/* 2> /dev/null | awk -F '"' '{print $2}')"
+  apt_proxies="$(apt-config dump 2> /dev/null | grep -iE '^Acquire::(http|https)::Proxy(::[^ ]+)? ' | awk -F'"' '{print $2}' | grep -viE '^(DIRECT|)$')"
   wget_proxies="$(grep -sE '^[^#]*http_proxy|^[^#]*https_proxy' '/etc/wgetrc' 2> /dev/null | awk -F '=' '{print $2}' | tr -d '"')"
   http_proxy=""
   unset noproxy_curl_argument curl_proxy_arg
@@ -929,7 +909,9 @@ build_support_archive_inputs() {
     "/lib/systemd/system/unifi.service" \
     "/var/lib/apt/" \
     "/usr/lib/unifi/data/db/version" \
-    "/var/lib/uosserver/"
+    "/var/lib/uosserver/" \
+    "/etc/containers/policy.json" \
+    "/home/uosserver/.config/containers/policy.json"
   local dpkg_log
   for dpkg_log in /var/log/dpkg.log*; do
     [[ -e "${dpkg_log}" ]] && archive_inputs+=("${dpkg_log}")
@@ -1152,6 +1134,16 @@ support_file() {
     echo -e "\n-----( dmesg | grep -iE 'apparmor.*DENIED' | tail -n 50 )----- \n"
     dmesg 2>&1 | grep -iE 'apparmor.*DENIED' | tail -n 50
   } &> "${support_dir}/apparmor-details"
+  {
+    echo -e "-----( ls -lR /etc/containers )----- \n"
+    if [[ -d /etc/containers ]]; then ls -lR /etc/containers 2>&1; else echo "/etc/containers is missing"; fi
+    echo -e "\n-----( dpkg -S /etc/containers/policy.json )----- \n"
+    dpkg -S /etc/containers/policy.json 2>&1
+    echo -e "\n-----( dpkg-query conffiles: containers packages )----- \n"
+    dpkg-query -W -f='${Package}: ${Conffiles}\n' golang-github-containers-common golang-github-containers-image containers-common podman 2>&1
+    echo -e "\n-----( podman --version )----- \n"
+    podman --version 2>&1
+  } &> "${support_dir}/containers-details"
   while read -r ood_dir; do
     {
       echo -e "-----( du -sh ${ood_dir} )----- \n" &>> "${support_dir}/no-disk-space-info"
@@ -2326,6 +2318,39 @@ run_apt_get_update_with_sha1_fallback() {
   fi
 }
 
+check_apt_proxy_blocks() {
+  local proxy_code proxy_reason proxy_action proxy_addr proxy_hosts hosts_pattern configured_proxy
+  [[ -s "/tmp/EUS/apt/apt-update.log" ]] || return 0
+  configured_proxy="$(apt-config dump 2> /dev/null | grep -iE '^Acquire::(http|https)::Proxy(::[^ ]+)? ' | awk -F'"' '{print $2}' | grep -viE '^(DIRECT|)$' | head -n1 | sed -E 's#(://)[^/@]*@#\1***@#')"
+  hosts_pattern='^(W|E): Failed to fetch .*'
+  if grep -qiE 'Invalid response from proxy: HTTP/[0-9.]+ [45][0-9]{2}' "/tmp/EUS/apt/apt-update.log"; then
+    proxy_code="$(grep -oiE 'Invalid response from proxy: HTTP/[0-9.]+ [45][0-9]{2}' "/tmp/EUS/apt/apt-update.log" | head -n1 | awk '{print $NF}')"
+    case "${proxy_code}" in
+      407) proxy_reason="requires authentication (HTTP 407)"; proxy_action="Please add valid credentials to your apt proxy configuration and run the script again." ;;
+      403) proxy_reason="denied access (HTTP 403)"; proxy_action="Please ask your network administrator to allow the repositories listed above through the proxy." ;;
+      *)   proxy_reason="returned an error (HTTP ${proxy_code})"; proxy_action="Please check the proxy configuration/logs, or ask your network administrator." ;;
+    esac
+    hosts_pattern='^(W|E): Failed to fetch .*Invalid response from proxy'
+  elif [[ -n "${configured_proxy}" ]] && grep -qiE 'Certificate verification failed|certificate is NOT trusted|certificate issuer is unknown' "/tmp/EUS/apt/apt-update.log"; then
+    proxy_reason="appears to intercept HTTPS and its CA certificate is not trusted by this system"; proxy_action="Please install your proxy's CA certificate on this system, or ask your network administrator."
+  elif [[ -n "${configured_proxy}" ]] && grep -qiE 'Could not connect to|Connection failed|Connection timed out|Could not resolve' "/tmp/EUS/apt/apt-update.log"; then
+    proxy_reason="could not be reached"; proxy_action="Please verify that the proxy is online and reachable from this system."
+  else
+    return 0
+  fi
+  proxy_hosts="$(grep -E "${hosts_pattern}" "/tmp/EUS/apt/apt-update.log" | grep -oE 'https?://[^/ ]+' | awk -F/ '{print $3}' | sort -u | paste -sd ',' - | sed 's/,/, /g')"
+  proxy_addr="$(grep -E 'Invalid response from proxy|Could not connect|Connection (failed|timed out)' "/tmp/EUS/apt/apt-update.log" | grep -oE '\[IP: [^]]+\]' | head -n1 | sed -E 's/^\[IP: (.*) ([0-9]+)\]$/\1:\2/')"
+  if [[ -z "${proxy_addr}" ]]; then proxy_addr="${configured_proxy}"; fi
+  echo -e "$(date +%F-%T.%6N) | Proxy ${proxy_addr:-unknown} ${proxy_reason} | hosts: ${proxy_hosts:-unknown}" &>> "${eus_dir}/logs/http-proxy.log"
+  if [[ "${apt_proxy_notified}" != 'true' ]]; then
+    apt_proxy_notified="true"
+    echo -e "${RED}#${RESET} Your proxy${proxy_addr:+ (${proxy_addr})} ${proxy_reason}!"
+    if [[ -n "${proxy_hosts}" ]]; then echo -e "${YELLOW}#${RESET} Affected repositories: ${proxy_hosts}"; fi
+    echo -e "${YELLOW}#${RESET} Packages from these repositories can't be downloaded, which may cause missing dependencies. ${proxy_action}\\n"
+    sleep 30
+  fi
+}
+
 run_apt_get_update() {
   eus_directory_location="/tmp/EUS"
   eus_create_directories "apt"
@@ -2404,6 +2429,7 @@ run_apt_get_update() {
     "${EUS_APT_ENV[@]}" apt-get update &> /tmp/EUS/apt/apt-update.log
     if "$(which dpkg)" -l dirmngr 2> /dev/null | awk '{print $1}' | grep -iq "^ii\\|^hi\\|^ri\\|^pi\\|^ui"; then if grep -qo 'NO_PUBKEY.*' /tmp/EUS/apt/apt-update.log; then run_apt_get_update; fi; fi
   fi
+  check_apt_proxy_blocks
   check_package_cache_file_corruption
   check_extended_states_corruption
   https_died_unexpectedly_check
@@ -6130,6 +6156,10 @@ libssl_installation_check() {
     libssl_version="3.0.0"
     libssl_url_arg="openssl"
     libssl_grep_arg="libssl3_3.0.*${architecture}.deb"
+    if ! [[ "${os_codename}" =~ (wheezy|jessie|stretch|buster|bullseye|bookworm|trixie|forky|unstable) ]]; then
+      libssl_package_name="libssl3"
+      libssl_index_suites="jammy-updates jammy-security jammy"
+    fi
     if ! "$(which dpkg)" -l libssl3 2> /dev/null | awk '{print $1}' | grep -iq "^ii\\|^hi\\|^ri\\|^pi\\|^ui"; then
       libssl_install_required="true"
       if "$(which dpkg)" -l libssl3t64 2> /dev/null | awk '{print $1}' | grep -iq "^ii\\|^hi\\|^ri\\|^pi\\|^ui"; then unset libssl_install_required; fi
@@ -6192,6 +6222,11 @@ libssl_installation_check() {
     libssl_version="1.1.0"
     libssl_url_arg="openssl"
     libssl_grep_arg="libssl1.1.*${architecture}.deb"
+    # Ubuntu's security.ubuntu.com now answers directory listings with 403, so resolve the .deb via the Packages index instead (Debian's deb.debian.org still lists directories).
+    if ! [[ "${os_codename}" =~ (wheezy|jessie|stretch|buster|bullseye|bookworm|trixie|forky|unstable) ]]; then
+      libssl_package_name="libssl1.1"
+      libssl_index_suites="focal-updates focal-security focal"
+    fi
     if ! "$(which dpkg)" -l libssl1.1 2> /dev/null | awk '{print $1}' | grep -iq "^ii\\|^hi\\|^ri\\|^pi\\|^ui"; then
       libssl_install_required="true"
     elif [[ "$(dpkg-query --showformat='${Version}' --show libssl1.1 2> /dev/null | sed -e 's/.*://' -e 's/-.*//g' -e 's/[^0-9.]//g' -e 's/\.//g')" -lt "${libssl_version//./}" ]]; then
@@ -9221,7 +9256,7 @@ uos_server_userns_check() {
   restrict="$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2> /dev/null)"
   echo -e "$(date +%F-%T.%6N) | kernel.apparmor_restrict_unprivileged_userns=${restrict:-n/a}" &>> "${eus_dir}/logs/uos-server-userns-check.log"
   if uos_server_userns_test "${eus_dir}/logs/uos-server-userns-check.log"; then echo -e "$(date +%F-%T.%6N) | User namespace creation OK" &>> "${eus_dir}/logs/uos-server-userns-check.log"; return 0; fi
-  echo -e "${YELLOW}#${RESET} Podman is not allowed to create a user namespace (AppArmor restriction), attempting to fix... \\n"
+  echo -e "${YELLOW}#${RESET} Podman is not allowed to create a user namespace (AppArmor restriction), attempting to fix..."
   if [[ "${restrict}" == "1" ]]; then
     systemctl enable --now apparmor &>> "${eus_dir}/logs/uos-server-userns-check.log"
     if ! [[ -e /etc/apparmor.d/unprivileged_userns ]]; then
@@ -9244,6 +9279,55 @@ uos_server_userns_check() {
   fi
 }
 
+uos_server_podman() {
+  local uos_uid
+  uos_uid="$(id -u uosserver 2> /dev/null)" || return 125
+  ( cd /tmp && runuser -u uosserver -- env HOME=/home/uosserver XDG_RUNTIME_DIR="/run/user/${uos_uid}" podman "$@" 2>> "${eus_dir}/logs/uos-server-leftover-check.log" )
+}
+
+# Returns 0 only when a unit file exists but the container, the image and the data volumes are all absent, i.e. a failed/aborted install.
+uos_server_leftover_install_check() {
+  local volumes
+  command -v runuser &> /dev/null || return 1
+  id uosserver &> /dev/null || return 1
+  uos_server_podman container exists uosserver; local rc="${?}"
+  echo -e "$(date +%F-%T.%6N) | podman container exists uosserver: rc=${rc}" &>> "${eus_dir}/logs/uos-server-leftover-check.log"
+  [[ "${rc}" == '1' ]] || return 1
+  volumes="$(uos_server_podman volume ls --format '{{.Name}}')" || return 1
+  echo -e "$(date +%F-%T.%6N) | volumes: ${volumes:-none}" &>> "${eus_dir}/logs/uos-server-leftover-check.log"
+  grep -qE '^uosserver_' <<< "${volumes}" && return 1
+  return 0
+}
+
+uos_server_already_installed_check() {
+  if ! is_systemd_unit_present "uosserver.service"; then return 0; fi
+  if uos_server_leftover_install_check; then
+    echo -e "$(date +%F-%T.%6N) | Leftovers of an incomplete installation found, continuing with the installation..." &>> "${eus_dir}/logs/uos-server-leftover-check.log"
+    echo -e "${YELLOW}#${RESET} Found leftovers of an incomplete UniFi OS Server installation..."
+    echo -e "${GRAY_R}#${RESET} Continuing with the installation... \\n"
+    sleep 3
+    return 0
+  fi
+  already_installed_check "UniFi OS Server" "true"
+}
+
+uos_server_containers_policy_check() {
+  if [[ -s "/etc/containers/policy.json" ]]; then echo -e "$(date +%F-%T.%6N) | /etc/containers/policy.json exists" &>> "${eus_dir}/logs/uos-server-containers-policy-check.log"; return 0; fi
+  echo -e "${YELLOW}#${RESET} /etc/containers/policy.json is missing, podman cannot load the container image without it..."
+  {
+    echo -e "$(date +%F-%T.%6N) | /etc/containers/policy.json is missing, owner: $(dpkg -S "/etc/containers/policy.json" 2>&1 | head -n1). Creating the default policy..."
+    mkdir -p /etc/containers
+  } &>> "${eus_dir}/logs/uos-server-containers-policy-check.log"
+  echo '{"default":[{"type":"insecureAcceptAnything"}]}' > "/etc/containers/policy.json" 2>> "${eus_dir}/logs/uos-server-containers-policy-check.log"
+  if [[ -s "/etc/containers/policy.json" ]]; then
+    echo -e "${GREEN}#${RESET} Successfully created the default /etc/containers/policy.json! \\n"
+    sleep 2
+  else
+    abort_reason="Failed to create /etc/containers/policy.json."
+    abort
+  fi
+}
+
 uos_server_install_process() {
   tmp_dir_candidates=("/tmp" "/var/tmp")
   uos_server_tmp_dir=""
@@ -9256,7 +9340,7 @@ uos_server_install_process() {
   free_disk_space_check "${uos_server_tmp_dir}" "2"
   free_disk_space_check "/var/lib" "1"
   free_disk_space_check "/home" "18"
-  if [[ -z "${uos_version}" ]]; then
+  if [[ -z "${uos_version}" || "${script_file_name}" =~ ^unifi-[0-9] ]]; then
     if [[ "$(command -v jq)" ]]; then latest_uos_release_api_status="$(curl "${curl_argument[@]}" "https://api.glennr.nl/api/uos-server-latest?status" 2> /dev/null | jq -r '.availability' 2> /dev/null)"; else latest_uos_release_api_status="$(curl "${curl_argument[@]}" "https://api.glennr.nl/api/uos-server-latest?status" 2> /dev/null | grep -oP '(?<="availability":")[^"]+')"; fi
     if [[ "${latest_uos_release_api_status}" == "OK" ]]; then
       if [[ -n "$(command -v jq)" ]]; then uos_version="$(curl "${curl_argument[@]}" "https://api.glennr.nl/api/latest-application-release?app=unifi-os-server&version=latest" 2> /dev/null | jq -r '.latest_release' 2> /dev/null)"; else uos_version="$(curl "${curl_argument[@]}" "https://api.glennr.nl/api/latest-application-release?app=unifi-os-server&version=latest" 2> /dev/null | sed -n 's/.*"latest_release":"\([^"]*\)".*/\1/p')"; fi
@@ -9341,6 +9425,9 @@ uos_server_install_process() {
         echo -e "${RED}#${RESET} Podman could not create a user namespace, this is usually an AppArmor restriction."
         echo -e "${RED}#${RESET} Check: dmesg | grep -i userns_create"
         echo -e "${RED}#${RESET} And: sysctl kernel.apparmor_restrict_unprivileged_userns \n"
+      fi
+      if grep -qsE 'no policy\.json file found|open /etc/containers/policy\.json' /var/lib/uosserver/logs/installer.log "${eus_dir}/logs/uos-server-install.log"; then
+        echo -e "${RED}#${RESET} Podman could not find /etc/containers/policy.json, check: ls -l /etc/containers/policy.json \\n"
       fi
       abort_reason="Failed to install UniFi OS Server ${uos_version}."
       abort
@@ -9484,7 +9571,7 @@ while true; do
       sleep 3
       unifi_core_system_check
       uos_server_install_required_packages_check
-      if is_systemd_unit_present "uosserver.service"; then already_installed_check "UniFi OS Server" "true"; fi
+      uos_server_already_installed_check
       uos_server_install_set_variables
       swap_file_check
       uos_server_install_ports_check
@@ -9492,13 +9579,13 @@ while true; do
       uos_server_logind_dbus_check
       uos_server_user_group_check
       uos_server_userns_check
+      uos_server_containers_policy_check
       uos_server_install_process
       ufw_ports_check uosserver
       public_install_check uosserver
       netcat_uninstall_check
       uos_server_install_installation_check
-      break
-      ;;
+      break;;
     2)
       if [[ "${unifi_os_server_unsupported}" != 'true' ]]; then
         header
@@ -9543,12 +9630,10 @@ while true; do
       public_install_check net
       netcat_uninstall_check
       network_install_installation_check
-      break
-      ;;
+      break;;
     *)
       header_red
       echo "Invalid choice."
-      sleep 1
-      ;;
+      sleep 1;;
   esac
 done

@@ -11,6 +11,23 @@
 #                                                                                                                                                                                                 #
 ###################################################################################################################################################################################################
 
+ |  UniFi Network Application Installation Script  |  Version 9.3.0
+  
+ - Improved the UniFi OS Server install process.
+ 
+ ####
+
+ |  UniFi Network Application Installation Script  |  Version 9.2.9
+  
+ - Added messaging when apt-get update detects proxy failures.
+ - Improved the UniFi OS Server install process.
+ - Improved Proxy detection and validation.
+ - Improved support files.
+ - Fixed leftovers of a failed UniFi OS Server install being treated as "already installed".
+ - Fixed the libssl download on Ubuntu when security.ubuntu.com returns 403.
+ 
+ ####
+
  |  UniFi Network Application Installation Script  |  Version 9.2.8
   
  - Added a check and automatic fix for AppArmor blocking Podman user namespaces, which made UniFi OS Server installs fail on Ubuntu 26.04.

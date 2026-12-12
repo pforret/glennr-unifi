@@ -11,6 +11,13 @@
 #                                                                                                                                                                                                 #
 ###################################################################################################################################################################################################
 
+ |  UniFi Easy Encrypt Script  |  Version 3.9.0
+  
+ - Added messaging when apt-get update detects proxy failures.
+ - Improved Proxy detection and validation.
+ 
+ ####
+
  |  UniFi Easy Encrypt Script  |  Version 3.8.9
   
  - Fixed UniFi OS Server start/stop.

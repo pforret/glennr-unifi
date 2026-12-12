@@ -3,7 +3,7 @@
 # UniFi Network Application Easy Update Script.
 # Script          | UniFi Network Easy Update Script
 # Version         | 9.9.9
-# Script Version  | 10.8.3
+# Script Version  | 10.8.5
 # Author          | Glenn Rietveld
 # Email           | glennrietveld8@hotmail.nl
 # Website         | https://GlennR.nl
@@ -756,46 +756,26 @@ check_apt_listbugs() {
 }
 
 validate_http_proxy() {
-  local proxy="$1"
-  if [[ "${proxy}" =~ ^(http|https):// ]]; then
-    local host_port="${proxy#*://}"
-    local host="${host_port%%:*}"
-    local port="${host_port##*:}"
-    if command -v getent >/dev/null 2>&1; then
-      if ! getent hosts "${host}" >/dev/null; then
-        echo -e "$(date +%F-%T.%6N) | Invalid proxy detected: ${proxy} (Unresolvable hostname via getent)" &>> "${eus_dir}/logs/http-proxy.log"
-        return 1
-      fi
-    else
-      if command -v host >/dev/null 2>&1; then
-        if ! host "${host}" >/dev/null 2>&1; then
-          echo -e "$(date +%F-%T.%6N) | Invalid proxy detected: ${proxy} (Unresolvable hostname via host)" &>> "${eus_dir}/logs/http-proxy.log"
-          return 1
-        fi
-      else
-        echo -e "$(date +%F-%T.%6N) | Warning: Neither getent nor host found, skipping hostname validation." &>> "${eus_dir}/logs/http-proxy.log"
-      fi
-    fi
-    if ! [[ "${port}" =~ ^[0-9]+$ ]]; then
-      echo -e "$(date +%F-%T.%6N) | Invalid proxy detected: ${proxy} (Invalid port: ${port})" &>> "${eus_dir}/logs/http-proxy.log"
-      return 1
-    fi
-    if (echo > "/dev/tcp/${host}/${port}") 2>/dev/null; then
-      return 0 # Proxy is valid
-    else
-      echo -e "$(date +%F-%T.%6N) | Invalid proxy detected: ${proxy} (Port unreachable)" &>> "${eus_dir}/logs/http-proxy.log"
-      return 1
-    fi
-  else
-    echo -e "$(date +%F-%T.%6N) | Invalid proxy detected: ${proxy} (Incorrect format)" &>> "${eus_dir}/logs/http-proxy.log"
-    return 1
+  local proxy="$1" host port
+  if ! [[ "${proxy}" =~ ^(https?)://([^/@]+@)?(\[[0-9a-fA-F:]+\]|[^/:@]+)(:([0-9]+))?(/.*)?$ ]]; then
+    echo -e "$(date +%F-%T.%6N) | Invalid proxy detected: ${proxy} (Incorrect format)" &>> "${eus_dir}/logs/http-proxy.log"; return 1
   fi
+  host="${BASH_REMATCH[3]//[\[\]]/}"; port="${BASH_REMATCH[5]}"
+  if ! [[ "${host}" =~ ^[0-9.]+$ || "${host}" == *:* ]]; then   # skip DNS check for IP literals
+    if command -v getent >/dev/null 2>&1 && ! getent hosts "${host}" >/dev/null; then
+      echo -e "$(date +%F-%T.%6N) | Invalid proxy detected: ${proxy} (Unresolvable hostname via getent)" &>> "${eus_dir}/logs/http-proxy.log"; return 1
+    fi
+  fi
+  if [[ -n "${port}" ]] && ! (echo > "/dev/tcp/${host}/${port}") 2>/dev/null; then
+    echo -e "$(date +%F-%T.%6N) | Invalid proxy detected: ${proxy} (Port unreachable)" &>> "${eus_dir}/logs/http-proxy.log"; return 1
+  fi
+  return 0
 }
 
 locate_http_proxy() {
   env_proxies="$(grep -sE '^[^#]*http_proxy|^[^#]*https_proxy' '/etc/environment' 2> /dev/null | awk -F '=' '{print $2}' | tr -d '"')"
   profile_proxies="$(find /etc/profile.d/ -type f -exec sh -c 'grep -E "^[^#]*http_proxy|^[^#]*https_proxy" "$1" | awk -F "=" "{print \$2}" | tr -d "\""' _ {} \;)"
-  apt_proxies="$(grep -siE '^[^#]*proxy' /etc/apt/apt.conf /etc/apt/apt.conf.d/* 2> /dev/null | awk -F '"' '{print $2}')"
+  apt_proxies="$(apt-config dump 2> /dev/null | grep -iE '^Acquire::(http|https)::Proxy(::[^ ]+)? ' | awk -F'"' '{print $2}' | grep -viE '^(DIRECT|)$')"
   wget_proxies="$(grep -sE '^[^#]*http_proxy|^[^#]*https_proxy' '/etc/wgetrc' 2> /dev/null | awk -F '=' '{print $2}' | tr -d '"')"
   http_proxy=""
   unset noproxy_curl_argument curl_proxy_arg
@@ -1280,6 +1260,16 @@ support_file() {
     echo -e "\n-----( dmesg | grep -iE 'apparmor.*DENIED' | tail -n 50 )----- \n"
     dmesg 2>&1 | grep -iE 'apparmor.*DENIED' | tail -n 50
   } &> "${support_dir}/apparmor-details"
+  {
+    echo -e "-----( ls -lR /etc/containers )----- \n"
+    if [[ -d /etc/containers ]]; then ls -lR /etc/containers 2>&1; else echo "/etc/containers is missing"; fi
+    echo -e "\n-----( dpkg -S /etc/containers/policy.json )----- \n"
+    dpkg -S /etc/containers/policy.json 2>&1
+    echo -e "\n-----( dpkg-query conffiles: containers packages )----- \n"
+    dpkg-query -W -f='${Package}: ${Conffiles}\n' golang-github-containers-common golang-github-containers-image containers-common podman 2>&1
+    echo -e "\n-----( podman --version )----- \n"
+    podman --version 2>&1
+  } &> "${support_dir}/containers-details"
   while read -r ood_dir; do
     {
       echo -e "-----( du -sh ${ood_dir} )----- \n" &>> "${support_dir}/no-disk-space-info"
@@ -3851,6 +3841,39 @@ run_apt_get_update_with_sha1_fallback() {
   fi
 }
 
+check_apt_proxy_blocks() {
+  local proxy_code proxy_reason proxy_action proxy_addr proxy_hosts hosts_pattern configured_proxy
+  [[ -s "/tmp/EUS/apt/apt-update.log" ]] || return 0
+  configured_proxy="$(apt-config dump 2> /dev/null | grep -iE '^Acquire::(http|https)::Proxy(::[^ ]+)? ' | awk -F'"' '{print $2}' | grep -viE '^(DIRECT|)$' | head -n1 | sed -E 's#(://)[^/@]*@#\1***@#')"
+  hosts_pattern='^(W|E): Failed to fetch .*'
+  if grep -qiE 'Invalid response from proxy: HTTP/[0-9.]+ [45][0-9]{2}' "/tmp/EUS/apt/apt-update.log"; then
+    proxy_code="$(grep -oiE 'Invalid response from proxy: HTTP/[0-9.]+ [45][0-9]{2}' "/tmp/EUS/apt/apt-update.log" | head -n1 | awk '{print $NF}')"
+    case "${proxy_code}" in
+      407) proxy_reason="requires authentication (HTTP 407)"; proxy_action="Please add valid credentials to your apt proxy configuration and run the script again." ;;
+      403) proxy_reason="denied access (HTTP 403)"; proxy_action="Please ask your network administrator to allow the repositories listed above through the proxy." ;;
+      *)   proxy_reason="returned an error (HTTP ${proxy_code})"; proxy_action="Please check the proxy configuration/logs, or ask your network administrator." ;;
+    esac
+    hosts_pattern='^(W|E): Failed to fetch .*Invalid response from proxy'
+  elif [[ -n "${configured_proxy}" ]] && grep -qiE 'Certificate verification failed|certificate is NOT trusted|certificate issuer is unknown' "/tmp/EUS/apt/apt-update.log"; then
+    proxy_reason="appears to intercept HTTPS and its CA certificate is not trusted by this system"; proxy_action="Please install your proxy's CA certificate on this system, or ask your network administrator."
+  elif [[ -n "${configured_proxy}" ]] && grep -qiE 'Could not connect to|Connection failed|Connection timed out|Could not resolve' "/tmp/EUS/apt/apt-update.log"; then
+    proxy_reason="could not be reached"; proxy_action="Please verify that the proxy is online and reachable from this system."
+  else
+    return 0
+  fi
+  proxy_hosts="$(grep -E "${hosts_pattern}" "/tmp/EUS/apt/apt-update.log" | grep -oE 'https?://[^/ ]+' | awk -F/ '{print $3}' | sort -u | paste -sd ',' - | sed 's/,/, /g')"
+  proxy_addr="$(grep -E 'Invalid response from proxy|Could not connect|Connection (failed|timed out)' "/tmp/EUS/apt/apt-update.log" | grep -oE '\[IP: [^]]+\]' | head -n1 | sed -E 's/^\[IP: (.*) ([0-9]+)\]$/\1:\2/')"
+  if [[ -z "${proxy_addr}" ]]; then proxy_addr="${configured_proxy}"; fi
+  echo -e "$(date +%F-%T.%6N) | Proxy ${proxy_addr:-unknown} ${proxy_reason} | hosts: ${proxy_hosts:-unknown}" &>> "${eus_dir}/logs/http-proxy.log"
+  if [[ "${apt_proxy_notified}" != 'true' ]]; then
+    apt_proxy_notified="true"
+    echo -e "${RED}#${RESET} Your proxy${proxy_addr:+ (${proxy_addr})} ${proxy_reason}!"
+    if [[ -n "${proxy_hosts}" ]]; then echo -e "${YELLOW}#${RESET} Affected repositories: ${proxy_hosts}"; fi
+    echo -e "${YELLOW}#${RESET} Packages from these repositories can't be downloaded, which may cause missing dependencies. ${proxy_action}\\n"
+    sleep 30
+  fi
+}
+
 run_apt_get_update() {
   eus_directory_location="/tmp/EUS"
   eus_create_directories "apt"
@@ -3929,6 +3952,7 @@ run_apt_get_update() {
     "${EUS_APT_ENV[@]}" apt-get update &> /tmp/EUS/apt/apt-update.log
     if "$(which dpkg)" -l dirmngr 2> /dev/null | awk '{print $1}' | grep -iq "^ii\\|^hi\\|^ri\\|^pi\\|^ui"; then if grep -qo 'NO_PUBKEY.*' /tmp/EUS/apt/apt-update.log; then run_apt_get_update; fi; fi
   fi
+  check_apt_proxy_blocks
   check_package_cache_file_corruption
   check_extended_states_corruption
   https_died_unexpectedly_check
@@ -6215,6 +6239,10 @@ libssl_installation_check() {
     libssl_version="3.0.0"
     libssl_url_arg="openssl"
     libssl_grep_arg="libssl3_3.0.*${architecture}.deb"
+    if ! [[ "${os_codename}" =~ (wheezy|jessie|stretch|buster|bullseye|bookworm|trixie|forky|unstable) ]]; then
+      libssl_package_name="libssl3"
+      libssl_index_suites="jammy-updates jammy-security jammy"
+    fi
     if ! "$(which dpkg)" -l libssl3 2> /dev/null | awk '{print $1}' | grep -iq "^ii\\|^hi\\|^ri\\|^pi\\|^ui"; then
       libssl_install_required="true"
       if "$(which dpkg)" -l libssl3t64 2> /dev/null | awk '{print $1}' | grep -iq "^ii\\|^hi\\|^ri\\|^pi\\|^ui"; then unset libssl_install_required; fi
@@ -6276,6 +6304,11 @@ libssl_installation_check() {
     libssl_version="1.1.0"
     libssl_url_arg="openssl"
     libssl_grep_arg="libssl1.1.*${architecture}.deb"
+    # Ubuntu's security.ubuntu.com now answers directory listings with 403, so resolve the .deb via the Packages index instead (Debian's deb.debian.org still lists directories).
+    if ! [[ "${os_codename}" =~ (wheezy|jessie|stretch|buster|bullseye|bookworm|trixie|forky|unstable) ]]; then
+      libssl_package_name="libssl1.1"
+      libssl_index_suites="focal-updates focal-security focal"
+    fi
     if ! "$(which dpkg)" -l libssl1.1 2> /dev/null | awk '{print $1}' | grep -iq "^ii\\|^hi\\|^ri\\|^pi\\|^ui"; then
       libssl_install_required="true"
     elif [[ "$(dpkg-query --showformat='${Version}' --show libssl1.1 2> /dev/null | sed -e 's/.*://' -e 's/-.*//g' -e 's/[^0-9.]//g' -e 's/\.//g')" -lt "${libssl_version//./}" ]]; then
@@ -12361,8 +12394,25 @@ uos_server_network_application_conflict() {
   uos_server_restore_unifi="false"
   local yes_no="" choice="" container_state=""
   if ! dpkg -s unifi &>/dev/null; then return 0; fi
+  uos_server_block_unifi_service
   if uosserver_healthy; then
     echo -e "$(date +%F-%T.%6N) | UniFi OS Server is healthy, no UniFi Network Application conflict handling required." &>> "${eus_dir}/logs/uos-server-unifi-conflict.log"
+    if unifi_network_application_running; then
+      echo -e "$(date +%F-%T.%6N) | unifi.service state: \"$(systemctl is-active unifi.service 2>/dev/null)\", sub state: \"$(systemctl show unifi.service --property=SubState --value 2>/dev/null)\", restarts: \"$(systemctl show unifi.service --property=NRestarts --value 2>/dev/null)\" while the UniFi OS Server is healthy, stopping and disabling unifi.service." &>> "${eus_dir}/logs/uos-server-unifi-conflict.log"
+      header_red
+      echo -e "${YELLOW}#${RESET} The UniFi Network Application service is running or trying to start while the UniFi OS Server is running..."
+      echo -e "${YELLOW}#${RESET} Both use overlapping ports and would block the UniFi OS Server from starting after the upgrade.\\n"
+      if ! stop_unifi_network_application; then
+        abort_reason="Failed to stop the UniFi Network Application, which is required to upgrade the UniFi OS Server"
+        abort
+      fi
+      echo -e "${GRAY_R}#${RESET} Disabling the UniFi Network Application..."
+      if systemctl disable unifi.service &>> "${eus_dir}/logs/uos-server-unifi-conflict.log"; then
+        echo -e "${GREEN}#${RESET} Successfully disabled the UniFi Network Application! \\n"
+      else
+        echo -e "${RED}#${RESET} Failed to disable the UniFi Network Application... \\n"
+      fi
+    fi
     return 0
   fi
   if ! unifi_network_application_running; then
@@ -12416,7 +12466,25 @@ uos_server_network_application_conflict() {
   fi
 }
 
+uos_server_block_unifi_service() {
+  uos_server_unifi_blocked="false"
+  if [[ "$(systemctl is-enabled unifi.service 2>/dev/null)" == 'masked'* ]]; then return 0; fi
+  if systemctl mask --runtime unifi.service &>> "${eus_dir}/logs/uos-server-unifi-conflict.log"; then
+    uos_server_unifi_blocked="true"
+    echo -e "$(date +%F-%T.%6N) | Runtime masked unifi.service for the duration of the UniFi OS Server upgrade." &>> "${eus_dir}/logs/uos-server-unifi-conflict.log"
+  fi
+}
+
+uos_server_unblock_unifi_service() {
+  if [[ "${uos_server_unifi_blocked}" != 'true' ]]; then return 0; fi
+  uos_server_unifi_blocked="false"
+  if systemctl unmask --runtime unifi.service &>> "${eus_dir}/logs/uos-server-unifi-conflict.log"; then
+    echo -e "$(date +%F-%T.%6N) | Removed the runtime mask of unifi.service." &>> "${eus_dir}/logs/uos-server-unifi-conflict.log"
+  fi
+}
+
 uos_server_restore_network_application() {
+  uos_server_unblock_unifi_service
   if [[ "${uos_server_restore_unifi}" != 'true' ]]; then return 0; fi
   uos_server_restore_unifi="false"
   echo -e "${GRAY_R}#${RESET} Stopping the UniFi OS Server and starting the UniFi Network Application again..."
@@ -13250,6 +13318,119 @@ show_spinner() {
   printf "\r\033[K"
 }
 
+internet_check_candidates_default=(
+  "http://connectivitycheck.gstatic.com/generate_204|204|"
+  "http://www.msftconnecttest.com/connecttest.txt|200|Microsoft Connect Test"
+  "http://detectportal.firefox.com/success.txt|200|success"
+)
+internet_check_candidates=("${internet_check_candidates_default[@]}")
+
+ensure_internet_connection() {
+  local timeout_seconds="${1:-10}" connect_timeout_seconds="${2:-4}" url expected_status expected_body response status body curl_exit wget_exit reason redirect_url
+  local remote_ip t_dns t_conn t_total meta host err_file err_out body_snippet resolved detail ts
+  local -a candidates=("${internet_check_candidates[@]}")
+  if [[ "${#candidates[@]}" -eq 0 ]]; then candidates=("${internet_check_candidates_default[@]}"); fi
+  local -a no_proxy_curl_args=()
+  if [[ -n "${curl_proxy_arg[*]}" ]]; then no_proxy_curl_args=("${curl_proxy_arg[@]}"); fi
+  internet_check_failures=()
+  echo -e "$(date +%F-%T.%6N) | Starting internet connectivity check..." &>> "${eus_dir}/logs/internet-check.log"
+  for candidate in "${candidates[@]}"; do
+    IFS='|' read -r url expected_status expected_body <<< "${candidate}"
+    status=""; body=""; reason=""; redirect_url=""; remote_ip=""; t_dns=""; t_conn=""; t_total=""; curl_exit=""; wget_exit=""; err_out=""
+    host="${url#*://}"; host="${host%%/*}"
+    if command -v curl &> /dev/null; then
+      err_file="$(mktemp)"
+      response="$(curl "${no_proxy_curl_args[@]}" --silent --show-error --max-time "${timeout_seconds}" --connect-timeout "${connect_timeout_seconds}" --write-out $'\n@@META@@%{http_code}|%{remote_ip}|%{time_namelookup}|%{time_connect}|%{time_total}|%{redirect_url}' "${url}" 2> "${err_file}")"
+      curl_exit="$?"
+      err_out="$(tr '\n' ' ' < "${err_file}")"; rm -f "${err_file}"
+      meta="${response##*$'\n'@@META@@}"
+      body="${response%$'\n'@@META@@*}"
+      IFS='|' read -r status remote_ip t_dns t_conn t_total redirect_url <<< "${meta}"
+      case "${curl_exit}" in
+        0) ;;
+        5) reason="could not resolve proxy";;
+        6) reason="could not resolve host (DNS)";;
+        7) reason="connection refused or network unreachable";;
+        28) if [[ "${t_conn}" =~ ^(0(\.0+)?)?$ ]]; then reason="connect timed out after ${connect_timeout_seconds}s"; else reason="timed out after ${timeout_seconds}s"; fi;;
+        *) reason="curl error ${curl_exit}";;
+      esac
+    elif command -v wget &> /dev/null; then
+      err_file="$(mktemp)"
+      body="$(timeout "${connect_timeout_seconds}" wget -o "${err_file}" -nv -S --tries=1 --max-redirect=0 --output-document=- "${url}")"
+      wget_exit="$?"
+      status="$(awk '/^ +HTTP\//{s=$2} END{print s}' "${err_file}")"
+      redirect_url="$(tr -d '\r' < "${err_file}" | awk 'tolower($1)=="location:"{u=$2} END{print u}')"
+      if [[ -z "${status}" ]]; then
+        err_out="$(tail -n1 "${err_file}")"
+        case "${wget_exit}:${err_out}" in
+          124:*) reason="connect timed out after ${connect_timeout_seconds}s";;
+          *"unable to resolve"*) reason="could not resolve host (DNS)";;
+          *"refused"*|*"unreachable"*) reason="connection refused or network unreachable";;
+          *) reason="wget error ${wget_exit}";;
+        esac
+      fi
+      rm -f "${err_file}"
+    else
+      echo -e "$(date +%F-%T.%6N) | Neither curl nor wget is available, skipping the internet connectivity check..." &>> "${eus_dir}/logs/internet-check.log"
+      return 0
+    fi
+    if [[ -z "${reason}" && "${status}" != "${expected_status}" ]]; then
+      reason="unexpected HTTP status ${status} (expected ${expected_status})"
+      if [[ -n "${redirect_url}" ]]; then reason+=", redirected to ${redirect_url}"; fi
+    fi
+    if [[ -z "${reason}" && -n "${expected_body}" ]]; then
+      body="$(tr -d '\r' <<< "${body}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+      if [[ "${body}" != "${expected_body}" ]]; then reason="unexpected response content (possible captive portal or filter)"; fi
+    fi
+    if [[ -z "${reason}" ]]; then
+      echo -e "$(date +%F-%T.%6N) | Internet connectivity confirmed via ${url}${remote_ip:+ (${remote_ip}, ${t_total}s)}." &>> "${eus_dir}/logs/internet-check.log"
+      internet_check_failures=()
+      return 0
+    fi
+    resolved=""
+    if [[ "${reason}" != *"(DNS)"* ]]; then resolved="$(timeout 3 getent ahosts "${host}" 2>/dev/null | awk '{print $1}' | sort -u | tr '\n' ' ' | sed 's/[[:space:]]*$//')"; fi
+    detail="http ${status:-none}"
+    if [[ -n "${curl_exit}" ]]; then detail="curl exit ${curl_exit}, ${detail}, dns ${t_dns}s, connect ${t_conn}s, total ${t_total}s"; fi
+    if [[ -n "${wget_exit}" ]]; then detail="wget exit ${wget_exit}, ${detail}"; fi
+    detail+=", resolved: ${resolved:-nothing}"
+    body_snippet="$(tr -d '\r' <<< "${body}" | tr '\n' ' ' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | cut -c1-200)"
+    ts="$(date +%F-%T.%6N)"
+    {
+      echo -e "${ts} | ${url} failed: ${reason}"
+      echo -e "${ts} |   ${detail}"
+      if [[ -n "${err_out}" && "${reason}" == *" error "* ]]; then echo -e "${ts} |   error: ${err_out}"; fi
+      if [[ -n "${body_snippet}" ]]; then echo -e "${ts} |   response: ${body_snippet}"; fi
+    } >> "${eus_dir}/logs/internet-check.log"
+    internet_check_failures+=("${url} - ${reason}")
+  done
+  echo -e "$(date +%F-%T.%6N) | All internet connectivity checks failed." &>> "${eus_dir}/logs/internet-check.log"
+  return 1
+}
+
+uos_server_trixie_internet_check() {
+  # Only needed when moving from UniFi OS Server 4.x/5.x (Bullseye) to 6.x or newer (Trixie migration).
+  local current_base="${uos_version%%-*}" target_base="${uos_server_version%%-*}" failure hint=""
+  if [[ -z "${current_base}" || -z "${target_base}" ]]; then return 0; fi
+  if version_ge "${current_base}" "6.0.0" || ! version_ge "${target_base}" "6.0.0"; then return 0; fi
+  echo -e "$(date +%F-%T.%6N) | Upgrade from ${current_base} to ${target_base} requires the Trixie migration, checking internet connection..." &>> "${eus_dir}/logs/internet-check.log"
+  if ! ensure_internet_connection 10; then
+    case "${internet_check_failures[*]}" in
+      *"(DNS)"*) hint="Check this server's DNS settings.";;
+      *"timed out"*|*"refused"*) hint="Check that your firewall allows outbound HTTP (port 80), over IPv4 and/or IPv6.";;
+      *"unexpected"*) hint="A proxy, captive portal or filter may be intercepting traffic.";;
+      *"proxy"*) hint="Check the configured HTTP proxy address.";;
+      *) hint="Check that this server can reach one of the servers above over HTTP (port 80).";;
+    esac
+    header_red
+    echo -e "${RED}#${RESET} An active internet connection is required to finalize the Trixie migration (UniFi OS Server ${current_base} -> ${target_base})."
+    echo -e "${RED}#${RESET} These hosts could not be reached:"
+    for failure in "${internet_check_failures[@]}"; do echo -e "${RED}#${RESET} - ${failure#http://}"; done
+    echo -e "${RED}#${RESET}\\n${RED}#${RESET} ${hint} Only one host needs to be reachable, then run the script again.\\n\\n"
+    author
+    eus_exit 1
+  fi
+}
+
 uos_server_upgrade_process() {
   tmp_dir_candidates=("/tmp" "/var/tmp")
   uos_server_install_flags=()
@@ -13261,6 +13442,7 @@ uos_server_upgrade_process() {
     fi
   done
   uos_server_set_variables
+  uos_server_trixie_internet_check
   uos_server_network_application_conflict
   uos_server_own_pids=()
   if systemctl is-active --quiet uosserver.service 2>/dev/null; then
@@ -13450,7 +13632,7 @@ run_upgrade_menu_for() {
       latest_rc="${latest_net_release_candidate}"
       ;;
     uosserver)
-      fallback_versions=("4.2.23" "4.3.6" "5.0.8" "5.1.21")
+      fallback_versions=("4.2.23" "4.3.6" "5.0.8" "5.1.42" "6.0.24")
       app_pretty="UniFi OS Server"
       get_uos_server_version
       current="${uos_version}"
