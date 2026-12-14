@@ -3,7 +3,7 @@
 # UniFi Easy Encrypt script.
 # Script          | UniFi Network Easy Encrypt Script
 # Version         | 3.7.6
-# Script Version  | 3.9.0
+# Script Version  | 3.9.1
 # Author          | Glenn Rietveld
 # Email           | glennrietveld8@hotmail.nl
 # Website         | https://GlennR.nl
@@ -2152,6 +2152,11 @@ add_repositories() {
     repo_entry="deb ${brackets}${repo_url}${repo_url_arguments} ${repo_codename}${repo_codename_argument} ${repo_component}"
   fi
   # Add repository to sources list
+  # deb822: the file must end with a blank line, otherwise the new stanza gets merged into the previous one.
+  if [[ "${use_deb822_format}" == 'true' && -s "${add_repositories_source_list}" ]]; then
+    if [[ -n "$(tail -c1 "${add_repositories_source_list}")" ]]; then echo >> "${add_repositories_source_list}"; fi
+    if [[ -n "$(tail -n1 "${add_repositories_source_list}" | tr -d '[:space:]')" ]]; then echo >> "${add_repositories_source_list}"; fi
+  fi
   if echo -e "${repo_entry}" >> "${add_repositories_source_list}"; then
     echo -e "$(date +%F-%T.%6N) | Successfully added \"${repo_entry}\" to ${add_repositories_source_list}!" &>> "${eus_dir}/logs/added-repository.log"
   else
@@ -3483,17 +3488,18 @@ if [[ -n "${auto_dns_challenge_provider}" ]]; then
     if ! /opt/certbot/bin/pip install certbot certbot &>> "${eus_dir}/logs/python-certbot.log"; then
       abort_reason="Failed to install certbot."; abort
     fi
-    if [[ ! -e /usr/bin/certbot ]]; then
-      # File/symlink doesn't exist at all → safe to create
+    if [[ -L /usr/bin/certbot && "$(readlink -f /usr/bin/certbot)" == "/opt/certbot/bin/certbot" ]]; then
+      :  # Correct
+    else
+      if [[ -e /usr/bin/certbot || -L /usr/bin/certbot ]]; then
+        if [[ -e /usr/bin/certbot.eus_org ]]; then
+          mv /usr/bin/certbot "/usr/bin/certbot.eus_org.$(date +%s)" &>> "${eus_dir}/logs/python-certbot.log"
+        else
+          mv /usr/bin/certbot /usr/bin/certbot.eus_org &>> "${eus_dir}/logs/python-certbot.log"
+        fi
+      fi
       if ! ln -s /opt/certbot/bin/certbot /usr/bin/certbot &>> "${eus_dir}/logs/python-certbot.log"; then
         abort_reason="Failed to create a symlink for certbot."; abort
-      fi
-    else
-      # Exists → check if it's already the correct symlink
-      if [[ -L /usr/bin/certbot && "$(readlink -f /usr/bin/certbot)" == "/opt/certbot/bin/certbot" ]]; then
-        echo "Symlink already exists and is correct."
-      else
-        abort_reason="/usr/bin/certbot already exists and is not the expected symlink."; abort
       fi
     fi
     # Install go

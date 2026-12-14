@@ -3,7 +3,7 @@
 # UniFi Network Application Easy Update Script.
 # Script          | UniFi Network Easy Update Script
 # Version         | 9.9.9
-# Script Version  | 10.8.5
+# Script Version  | 10.8.6
 # Author          | Glenn Rietveld
 # Email           | glennrietveld8@hotmail.nl
 # Website         | https://GlennR.nl
@@ -2450,6 +2450,11 @@ add_repositories() {
     repo_entry="deb ${brackets}${repo_url}${repo_url_arguments} ${repo_codename}${repo_codename_argument} ${repo_component}"
   fi
   # Add repository to sources list
+  # deb822: the file must end with a blank line, otherwise the new stanza gets merged into the previous one.
+  if [[ "${use_deb822_format}" == 'true' && -s "${add_repositories_source_list}" ]]; then
+    if [[ -n "$(tail -c1 "${add_repositories_source_list}")" ]]; then echo >> "${add_repositories_source_list}"; fi
+    if [[ -n "$(tail -n1 "${add_repositories_source_list}" | tr -d '[:space:]')" ]]; then echo >> "${add_repositories_source_list}"; fi
+  fi
   if echo -e "${repo_entry}" >> "${add_repositories_source_list}"; then
     echo -e "$(date +%F-%T.%6N) | Successfully added \"${repo_entry}\" to ${add_repositories_source_list}!" &>> "${eus_dir}/logs/added-repository.log"
   else

@@ -11,6 +11,13 @@
 #                                                                                                                                                                                                 #
 ###################################################################################################################################################################################################
 
+ |  UniFi Easy Encrypt Script  |  Version 3.9.1
+  
+ - Improved certbot symlink checking.
+ - Improved adding sources to source files.
+ 
+ ####
+
  |  UniFi Easy Encrypt Script  |  Version 3.9.0
   
  - Added messaging when apt-get update detects proxy failures.

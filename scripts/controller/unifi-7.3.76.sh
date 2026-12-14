@@ -77,7 +77,7 @@
 
 # Script                | UniFi Network/OS Easy Installation Script
 # Version               | 9.0.2
-# Script Version        | 9.3.0
+# Script Version        | 9.3.1
 # Application version   | 7.3.76
 # Debian Repo version   | 7.3.76-19582-1
 # UOS Server version    | 6.0.24
@@ -3644,6 +3644,11 @@ add_repositories() {
     repo_entry="deb ${brackets}${repo_url}${repo_url_arguments} ${repo_codename}${repo_codename_argument} ${repo_component}"
   fi
   # Add repository to sources list
+  # deb822: the file must end with a blank line, otherwise the new stanza gets merged into the previous one.
+  if [[ "${use_deb822_format}" == 'true' && -s "${add_repositories_source_list}" ]]; then
+    if [[ -n "$(tail -c1 "${add_repositories_source_list}")" ]]; then echo >> "${add_repositories_source_list}"; fi
+    if [[ -n "$(tail -n1 "${add_repositories_source_list}" | tr -d '[:space:]')" ]]; then echo >> "${add_repositories_source_list}"; fi
+  fi
   if echo -e "${repo_entry}" >> "${add_repositories_source_list}"; then
     echo -e "$(date +%F-%T.%6N) | Successfully added \"${repo_entry}\" to ${add_repositories_source_list}!" &>> "${eus_dir}/logs/added-repository.log"
   else

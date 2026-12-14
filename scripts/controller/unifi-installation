@@ -11,6 +11,12 @@
 #                                                                                                                                                                                                 #
 ###################################################################################################################################################################################################
 
+ |  UniFi Network Application Installation Script  |  Version 9.3.1
+  
+ - Improved adding sources to source files.
+ 
+ ####
+
  |  UniFi Network Application Installation Script  |  Version 9.3.0
   
  - Improved the UniFi OS Server install process.

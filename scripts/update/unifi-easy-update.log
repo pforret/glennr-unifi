@@ -11,6 +11,12 @@
 #                                                                                                                                                                                                 #
 ###################################################################################################################################################################################################
 
+ |  UniFi Easy Update Script  |  Version 10.8.6
+  
+ - Improved adding sources to source files.
+
+ ####
+
  |  UniFi Easy Update Script  |  Version 10.8.5
   
  - Improved the UniFi OS Server upgrade process.
