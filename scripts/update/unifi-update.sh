@@ -3,7 +3,7 @@
 # UniFi Network Application Easy Update Script.
 # Script          | UniFi Network Easy Update Script
 # Version         | 9.9.9
-# Script Version  | 10.8.6
+# Script Version  | 10.8.7
 # Author          | Glenn Rietveld
 # Email           | glennrietveld8@hotmail.nl
 # Website         | https://GlennR.nl
@@ -13328,109 +13328,156 @@ internet_check_candidates_default=(
   "http://www.msftconnecttest.com/connecttest.txt|200|Microsoft Connect Test"
   "http://detectportal.firefox.com/success.txt|200|success"
 )
+internet_check_candidates_extended=(
+  "${internet_check_candidates_default[@]}"
+  "https://fw-update.ubnt.com/|404|"
+  "https://deb.debian.org/debian/dists/trixie/|200|"
+)
 internet_check_candidates=("${internet_check_candidates_default[@]}")
 
-ensure_internet_connection() {
-  local timeout_seconds="${1:-10}" connect_timeout_seconds="${2:-4}" url expected_status expected_body response status body curl_exit wget_exit reason redirect_url
-  local remote_ip t_dns t_conn t_total meta host err_file err_out body_snippet resolved detail ts
-  local -a candidates=("${internet_check_candidates[@]}")
-  if [[ "${#candidates[@]}" -eq 0 ]]; then candidates=("${internet_check_candidates_default[@]}"); fi
+internet_check_emit() {
+  local log="${4//$'\n'/$'\x1f'}"
+  printf '%s\x1e%s\x1e%s\x1e%s\n' "${1}" "${2}" "${3}" "${log}"
+}
+
+internet_check_one() {
+  local candidate="${1}" timeout_seconds="${2}" connect_timeout_seconds="${3}" idx="${4}" log=""
+  local url expected_status expected_body response wget_out status body curl_exit wget_exit reason redirect_url
+  local remote_ip t_dns t_conn t_total meta host err_out body_snippet resolved detail ts
   local -a no_proxy_curl_args=()
   if [[ -n "${curl_proxy_arg[*]}" ]]; then no_proxy_curl_args=("${curl_proxy_arg[@]}"); fi
+  IFS='|' read -r url expected_status expected_body <<< "${candidate}"
+  status=""; body=""; reason=""; redirect_url=""; remote_ip=""; t_dns=""; t_conn=""; t_total=""; curl_exit=""; wget_exit=""; err_out=""
+  host="${url#*://}"; host="${host%%/*}"
+  if command -v curl &> /dev/null; then
+    response="$(curl "${no_proxy_curl_args[@]}" --silent --show-error --proto '=http,https' --max-time "${timeout_seconds}" --connect-timeout "${connect_timeout_seconds}" --write-out $'\n@@META@@%{http_code}|%{remote_ip}|%{time_namelookup}|%{time_connect}|%{time_total}|%{redirect_url}@@END@@' "${url}" 2>&1)"
+    curl_exit="$?"
+    if [[ "${response}" == *"@@META@@"*"@@END@@"* ]]; then
+      meta="${response##*@@META@@}"; meta="${meta%%@@END@@*}"
+      body="${response%%@@META@@*}"; body="${body%$'\n'}${response##*@@END@@}"
+    else
+      meta=""; body="${response}"
+    fi
+    IFS='|' read -r status remote_ip t_dns t_conn t_total redirect_url <<< "${meta}"
+    if [[ "${curl_exit}" -ne 0 ]]; then err_out="$(tr '\n' ' ' <<< "${body}")"; body=""; fi
+    case "${curl_exit}" in
+      0) ;;
+      5) reason="could not resolve proxy";;
+      6) reason="could not resolve host (DNS)";;
+      7) reason="connection refused or network unreachable";;
+      28) if [[ "${t_conn}" =~ ^(0(\.0+)?)?$ ]]; then reason="connect timed out after ${connect_timeout_seconds}s"; else reason="timed out after ${timeout_seconds}s"; fi;;
+      35|51|58|59|60|77) reason="TLS/certificate error (curl ${curl_exit})";;
+      *) reason="curl error ${curl_exit}";;
+    esac
+  elif command -v wget &> /dev/null; then
+    wget_out="$(timeout --foreground "${connect_timeout_seconds}" wget -nv -S --tries=1 --max-redirect=0 --output-document=- "${url}" 2>&1)"
+    wget_exit="$?"
+    status="$(awk '/^ +HTTP\//{s=$2} END{print s}' <<< "${wget_out}")"
+    redirect_url="$(tr -d '\r' <<< "${wget_out}" | awk 'tolower($1)=="location:"{u=$2} END{print u}')"
+    body="$(sed -E 's/[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9:]{8} URL:.*$//' <<< "${wget_out}" | grep -vE '^[[:space:]]*(HTTP/|[A-Za-z_-]+:)' || true)"
+    if [[ -z "${status}" ]]; then
+      err_out="$(tail -n1 <<< "${wget_out}")"
+      case "${wget_exit}:${err_out}" in
+        124:*) reason="connect timed out after ${connect_timeout_seconds}s";;
+        *"unable to resolve"*) reason="could not resolve host (DNS)";;
+        *"refused"*|*"unreachable"*) reason="connection refused or network unreachable";;
+        *"ertificate"*) reason="TLS/certificate error (wget ${wget_exit})";;
+        *) reason="wget error ${wget_exit}";;
+      esac
+    fi
+  else
+    internet_check_emit "${idx}" ok "" "$(date +%F-%T.%6N) | Neither curl nor wget is available, skipping the internet connectivity check..."
+    return 0
+  fi
+  if [[ -z "${reason}" && "${status}" != "${expected_status}" ]]; then
+    reason="unexpected HTTP status ${status} (expected ${expected_status})"
+    redirect_url="$(tr -d '\134' <<< "${redirect_url}" | tr -cd '[:print:]' | cut -c1-200)"
+    if [[ -n "${redirect_url}" ]]; then reason+=", redirected to ${redirect_url}"; fi
+  fi
+  if [[ -z "${reason}" && -n "${expected_body}" ]]; then
+    body="$(tr -d '\r' <<< "${body}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+    if [[ "${body}" != "${expected_body}" ]]; then reason="unexpected response content (possible captive portal or filter)"; fi
+  fi
+  if [[ -z "${reason}" ]]; then
+    internet_check_emit "${idx}" ok "" "$(date +%F-%T.%6N) | Internet connectivity confirmed via ${url}${remote_ip:+ (${remote_ip}, ${t_total}s)}."
+    return 0
+  fi
+  resolved=""
+  if [[ "${reason}" != *"(DNS)"* ]]; then resolved="$(timeout --foreground 3 getent ahosts "${host}" 2>/dev/null | awk '{print $1}' | sort -u | tr '\n' ' ' | sed 's/[[:space:]]*$//')"; fi
+  detail="http ${status:-none}"
+  if [[ -n "${curl_exit}" ]]; then detail="curl exit ${curl_exit}, ${detail}, dns ${t_dns}s, connect ${t_conn}s, total ${t_total}s"; fi
+  if [[ -n "${wget_exit}" ]]; then detail="wget exit ${wget_exit}, ${detail}"; fi
+  detail+=", resolved: ${resolved:-nothing}"
+  body_snippet="$(tr -d '\r\134' <<< "${body}" | tr '\n' ' ' | tr -cd '[:print:]' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | cut -c1-200)"
+  ts="$(date +%F-%T.%6N)"
+  log="$({
+    echo -e "${ts} | ${url} failed: ${reason}"
+    echo -e "${ts} |   ${detail}"
+    if [[ -n "${err_out}" && "${reason}" == *" error "* ]]; then echo -e "${ts} |   error: ${err_out}"; fi
+    if [[ -n "${body_snippet}" ]]; then echo -e "${ts} |   response: ${body_snippet}"; fi
+  })"
+  internet_check_emit "${idx}" fail "${url} - ${reason}" "${log}"
+  return 1
+}
+
+ensure_internet_connection() {
+  local timeout_seconds="${1:-10}" connect_timeout_seconds="${2:-4}"
+  local i fd bg_pid status failure log result="fail" winner_log=""
+  local -a candidates=("${internet_check_candidates[@]}") fail_logs=()
+  if [[ "${#candidates[@]}" -eq 0 ]]; then candidates=("${internet_check_candidates_default[@]}"); fi
   internet_check_failures=()
   echo -e "$(date +%F-%T.%6N) | Starting internet connectivity check..." &>> "${eus_dir}/logs/internet-check.log"
-  for candidate in "${candidates[@]}"; do
-    IFS='|' read -r url expected_status expected_body <<< "${candidate}"
-    status=""; body=""; reason=""; redirect_url=""; remote_ip=""; t_dns=""; t_conn=""; t_total=""; curl_exit=""; wget_exit=""; err_out=""
-    host="${url#*://}"; host="${host%%/*}"
-    if command -v curl &> /dev/null; then
-      err_file="$(mktemp)"
-      response="$(curl "${no_proxy_curl_args[@]}" --silent --show-error --max-time "${timeout_seconds}" --connect-timeout "${connect_timeout_seconds}" --write-out $'\n@@META@@%{http_code}|%{remote_ip}|%{time_namelookup}|%{time_connect}|%{time_total}|%{redirect_url}' "${url}" 2> "${err_file}")"
-      curl_exit="$?"
-      err_out="$(tr '\n' ' ' < "${err_file}")"; rm -f "${err_file}"
-      meta="${response##*$'\n'@@META@@}"
-      body="${response%$'\n'@@META@@*}"
-      IFS='|' read -r status remote_ip t_dns t_conn t_total redirect_url <<< "${meta}"
-      case "${curl_exit}" in
-        0) ;;
-        5) reason="could not resolve proxy";;
-        6) reason="could not resolve host (DNS)";;
-        7) reason="connection refused or network unreachable";;
-        28) if [[ "${t_conn}" =~ ^(0(\.0+)?)?$ ]]; then reason="connect timed out after ${connect_timeout_seconds}s"; else reason="timed out after ${timeout_seconds}s"; fi;;
-        *) reason="curl error ${curl_exit}";;
-      esac
-    elif command -v wget &> /dev/null; then
-      err_file="$(mktemp)"
-      body="$(timeout "${connect_timeout_seconds}" wget -o "${err_file}" -nv -S --tries=1 --max-redirect=0 --output-document=- "${url}")"
-      wget_exit="$?"
-      status="$(awk '/^ +HTTP\//{s=$2} END{print s}' "${err_file}")"
-      redirect_url="$(tr -d '\r' < "${err_file}" | awk 'tolower($1)=="location:"{u=$2} END{print u}')"
-      if [[ -z "${status}" ]]; then
-        err_out="$(tail -n1 "${err_file}")"
-        case "${wget_exit}:${err_out}" in
-          124:*) reason="connect timed out after ${connect_timeout_seconds}s";;
-          *"unable to resolve"*) reason="could not resolve host (DNS)";;
-          *"refused"*|*"unreachable"*) reason="connection refused or network unreachable";;
-          *) reason="wget error ${wget_exit}";;
-        esac
-      fi
-      rm -f "${err_file}"
-    else
-      echo -e "$(date +%F-%T.%6N) | Neither curl nor wget is available, skipping the internet connectivity check..." &>> "${eus_dir}/logs/internet-check.log"
-      return 0
-    fi
-    if [[ -z "${reason}" && "${status}" != "${expected_status}" ]]; then
-      reason="unexpected HTTP status ${status} (expected ${expected_status})"
-      if [[ -n "${redirect_url}" ]]; then reason+=", redirected to ${redirect_url}"; fi
-    fi
-    if [[ -z "${reason}" && -n "${expected_body}" ]]; then
-      body="$(tr -d '\r' <<< "${body}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
-      if [[ "${body}" != "${expected_body}" ]]; then reason="unexpected response content (possible captive portal or filter)"; fi
-    fi
-    if [[ -z "${reason}" ]]; then
-      echo -e "$(date +%F-%T.%6N) | Internet connectivity confirmed via ${url}${remote_ip:+ (${remote_ip}, ${t_total}s)}." &>> "${eus_dir}/logs/internet-check.log"
-      internet_check_failures=()
-      return 0
-    fi
-    resolved=""
-    if [[ "${reason}" != *"(DNS)"* ]]; then resolved="$(timeout 3 getent ahosts "${host}" 2>/dev/null | awk '{print $1}' | sort -u | tr '\n' ' ' | sed 's/[[:space:]]*$//')"; fi
-    detail="http ${status:-none}"
-    if [[ -n "${curl_exit}" ]]; then detail="curl exit ${curl_exit}, ${detail}, dns ${t_dns}s, connect ${t_conn}s, total ${t_total}s"; fi
-    if [[ -n "${wget_exit}" ]]; then detail="wget exit ${wget_exit}, ${detail}"; fi
-    detail+=", resolved: ${resolved:-nothing}"
-    body_snippet="$(tr -d '\r' <<< "${body}" | tr '\n' ' ' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | cut -c1-200)"
-    ts="$(date +%F-%T.%6N)"
-    {
-      echo -e "${ts} | ${url} failed: ${reason}"
-      echo -e "${ts} |   ${detail}"
-      if [[ -n "${err_out}" && "${reason}" == *" error "* ]]; then echo -e "${ts} |   error: ${err_out}"; fi
-      if [[ -n "${body_snippet}" ]]; then echo -e "${ts} |   response: ${body_snippet}"; fi
-    } >> "${eus_dir}/logs/internet-check.log"
-    internet_check_failures+=("${url} - ${reason}")
+  exec {fd}< <(
+    set -m
+    # shellcheck disable=SC2154
+    trap 'for pgid in $(jobs -p); do kill -- "-${pgid}" &> /dev/null; done; exit 0' TERM
+    for i in "${!candidates[@]}"; do
+      internet_check_one "${candidates[i]}" "${timeout_seconds}" "${connect_timeout_seconds}" "${i}" &
+    done
+    wait
+  )
+  bg_pid="$!"
+  while IFS=$'\x1e' read -r -u "${fd}" _ status failure log; do
+    log="${log//$'\x1f'/$'\n'}"
+    if [[ "${status}" == "ok" ]]; then winner_log="${log}"; result="ok"; break; fi
+    fail_logs+=("${log}")
+    internet_check_failures+=("${failure}")
   done
+  exec {fd}<&-
+  if [[ -n "${bg_pid}" ]]; then kill "${bg_pid}" &> /dev/null || true; fi
+  for log in "${fail_logs[@]}"; do echo -e "${log}" >> "${eus_dir}/logs/internet-check.log"; done
+  if [[ "${result}" == "ok" ]]; then
+    echo -e "${winner_log}" >> "${eus_dir}/logs/internet-check.log"
+    internet_check_failures=()
+    return 0
+  fi
   echo -e "$(date +%F-%T.%6N) | All internet connectivity checks failed." &>> "${eus_dir}/logs/internet-check.log"
   return 1
 }
 
 uos_server_trixie_internet_check() {
   # Only needed when moving from UniFi OS Server 4.x/5.x (Bullseye) to 6.x or newer (Trixie migration).
-  local current_base="${uos_version%%-*}" target_base="${uos_server_version%%-*}" failure hint=""
+  local current_base="${uos_version%%-*}" target_base="${uos_server_version%%-*}" failure joined
+  local -a hints=()
   if [[ -z "${current_base}" || -z "${target_base}" ]]; then return 0; fi
   if version_ge "${current_base}" "6.0.0" || ! version_ge "${target_base}" "6.0.0"; then return 0; fi
+  if version_ge "${target_base}" "6.1.0"; then internet_check_candidates=("${internet_check_candidates_extended[@]}"); else internet_check_candidates=("${internet_check_candidates_default[@]}"); fi
   echo -e "$(date +%F-%T.%6N) | Upgrade from ${current_base} to ${target_base} requires the Trixie migration, checking internet connection..." &>> "${eus_dir}/logs/internet-check.log"
   if ! ensure_internet_connection 10; then
-    case "${internet_check_failures[*]}" in
-      *"(DNS)"*) hint="Check this server's DNS settings.";;
-      *"timed out"*|*"refused"*) hint="Check that your firewall allows outbound HTTP (port 80), over IPv4 and/or IPv6.";;
-      *"unexpected"*) hint="A proxy, captive portal or filter may be intercepting traffic.";;
-      *"proxy"*) hint="Check the configured HTTP proxy address.";;
-      *) hint="Check that this server can reach one of the servers above over HTTP (port 80).";;
-    esac
+    joined="${internet_check_failures[*]}"
+    if [[ "${joined}" == *"(DNS)"* ]]; then hints+=("Check this server's DNS settings."); fi
+    if [[ "${joined}" == *"timed out"* || "${joined}" == *"refused"* ]]; then hints+=("Check that your firewall allows outbound HTTP (port 80)$([[ "${#internet_check_candidates[@]}" -gt 3 ]] && echo " and HTTPS (port 443)"), over IPv4 and/or IPv6."); fi
+    if [[ "${joined}" == *"TLS/certificate"* ]]; then hints+=("Check this server's date and time, and that the ca-certificates package is up to date."); fi
+    if [[ "${joined}" == *"unexpected"* ]]; then hints+=("A proxy, captive portal or filter may be intercepting traffic."); fi
+    if [[ "${joined}" == *"proxy"* ]]; then hints+=("Check the configured HTTP proxy address."); fi
+    if [[ "${#hints[@]}" -eq 0 ]]; then hints+=("Check that this server can reach one of the servers above."); fi
     header_red
     echo -e "${RED}#${RESET} An active internet connection is required to finalize the Trixie migration (UniFi OS Server ${current_base} -> ${target_base})."
     echo -e "${RED}#${RESET} These hosts could not be reached:"
-    for failure in "${internet_check_failures[@]}"; do echo -e "${RED}#${RESET} - ${failure#http://}"; done
-    echo -e "${RED}#${RESET}\\n${RED}#${RESET} ${hint} Only one host needs to be reachable, then run the script again.\\n\\n"
+    for failure in "${internet_check_failures[@]}"; do echo -e "${RED}#${RESET} - ${failure#*://}"; done
+    echo -e "${RED}#${RESET}"
+    for hint in "${hints[@]}"; do echo -e "${RED}#${RESET} ${hint}"; done
+    echo -e "${RED}#${RESET} Only one host needs to be reachable, then run the script again.\\n\\n"
     author
     eus_exit 1
   fi
