@@ -77,7 +77,7 @@
 
 # Script                | UniFi Network/OS Easy Installation Script
 # Version               | 9.0.2
-# Script Version        | 9.3.1
+# Script Version        | 9.3.2
 # Application version   | 5.12.72
 # Debian Repo version   | 5.12.72-13103-1
 # UOS Server version    | 6.0.24
@@ -8872,24 +8872,24 @@ ufw_ports_check() {
   esac
   # If ufw is active, validate ports
   if ufw status verbose | awk '/^Status:/{print $2}' | grep -xq "active"; then
-    if [[ "${app_type}" == "net" ]]; then
+    #if [[ "${app_type}" == "net" ]]; then
       # Ask if discovery port should be included
-      if [[ "${script_option_skip}" != 'true' && "${script_option_local_install}" != 'true' ]]; then
-        while true; do
-          read -rp $'\033[39m#\033[0m Is/will your application only be used locally (regarding device discovery)? (Y/n) ' yes_no
-          case "${yes_no}" in
-            [Yy]*|"")
-              echo -e "${GRAY_R}#${RESET} Adding device discovery port 10001/udp.\\n"
-              base_ports+=("10001/udp")
-              break;;
-            [Nn]*) echo ""; break ;;
-            *) echo -e "\\n${RED}#${RESET} Invalid input, please answer Yes or No (y/n)...\\n";;
-          esac
-        done
-      elif [[ "${script_option_local_install}" == 'true' ]]; then
-        base_ports+=("10001/udp")
-      fi
+    if [[ "${script_option_skip}" != 'true' && "${script_option_local_install}" != 'true' ]]; then
+      while true; do
+        read -rp $'\033[39m#\033[0m Is/will your application only be used locally (regarding device discovery)? (Y/n) ' yes_no
+        case "${yes_no}" in
+          [Yy]*|"")
+            echo -e "${GRAY_R}#${RESET} Adding device discovery port 10001/udp.\\n"
+            base_ports+=("10001/udp")
+            break;;
+          [Nn]*) echo ""; break ;;
+          *) echo -e "\\n${RED}#${RESET} Invalid input, please answer Yes or No (y/n)...\\n";;
+        esac
+      done
+    elif [[ "${script_option_local_install}" == 'true' ]]; then
+      base_ports+=("10001/udp")
     fi
+    #fi
     if [[ "${script_option_skip}" != 'true' ]]; then
       while true; do
         read -rp $'\033[39m#\033[0m Do you want the script to add the required ports to UFW for '"${app_type_pretty}"'? (Y/n) ' yes_no

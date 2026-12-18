@@ -11,6 +11,12 @@
 #                                                                                                                                                                                                 #
 ###################################################################################################################################################################################################
 
+ |  UniFi Network Application Installation Script  |  Version 9.3.2
+  
+ - Fixed an issue where UFW wouldn't open port 10001/udp for UniFi OS Server.
+ 
+ ####
+
  |  UniFi Network Application Installation Script  |  Version 9.3.1
   
  - Improved adding sources to source files.
