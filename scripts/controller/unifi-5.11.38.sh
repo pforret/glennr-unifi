@@ -77,7 +77,7 @@
 
 # Script                | UniFi Network/OS Easy Installation Script
 # Version               | 9.0.2
-# Script Version        | 9.3.2
+# Script Version        | 9.3.3
 # Application version   | 5.11.38
 # Debian Repo version   | 5.11.38-12698-1
 # UOS Server version    | 6.0.24
@@ -3377,7 +3377,7 @@ get_distro() {
     elif [[ "${os_codename}" =~ ^(oracular)$ ]]; then repo_codename="oracular"; os_codename="oracular"; os_id="ubuntu"
     elif [[ "${os_codename}" =~ ^(plucky)$ ]]; then repo_codename="plucky"; os_codename="plucky"; os_id="ubuntu"
     elif [[ "${os_codename}" =~ ^(questing)$ ]]; then repo_codename="questing"; os_codename="questing"; os_id="ubuntu"
-    elif [[ "${os_codename}" =~ ^(resolute)$ ]]; then repo_codename="resolute"; os_codename="resolute"; os_id="ubuntu"
+    elif [[ "${os_codename}" =~ ^(resolute|adrien)$ ]]; then repo_codename="resolute"; os_codename="resolute"; os_id="ubuntu"
     elif [[ "${os_codename}" =~ ^(stonking)$ ]]; then repo_codename="stonking"; os_codename="stonking"; os_id="ubuntu"
     elif [[ "${os_codename}" =~ ^(jessie|betsy)$ ]]; then repo_codename="jessie"; os_codename="jessie"; os_id="debian"
     elif [[ "${os_codename}" =~ ^(stretch|continuum|helium|cindy|tyche|ascii)$ ]]; then repo_codename="stretch"; os_codename="stretch"; os_id="debian"
