@@ -77,7 +77,7 @@
 
 # Script                | UniFi Network/OS Easy Installation Script
 # Version               | 9.0.2
-# Script Version        | 9.3.3
+# Script Version        | 9.3.4
 # Application version   | 10.6.109
 # Debian Repo version   | 10.6.109-36013-1
 # UOS Server version    | 6.0.24
@@ -683,13 +683,17 @@ locate_http_proxy() {
 set_curl_arguments() {
   eus_dir_value
   locate_http_proxy
-  if [[ "$(command -v jq)" ]]; then ssl_check_status="$(curl "${curl_proxy_arg[@]}" --silent "https://api.glennr.nl/api/ssl-check" 2> /dev/null | jq -r '.status' 2> /dev/null)"; else ssl_check_status="$(curl "${curl_proxy_arg[@]}" --silent "https://api.glennr.nl/api/ssl-check" 2> /dev/null | grep -oP '(?<="status":")[^"]+')"; fi
+  if [[ "$(command -v jq)" ]]; then ssl_check_status="$(curl "${curl_proxy_arg[@]}" --silent --max-time 10 "https://api.glennr.nl/api/ssl-check" 2> /dev/null | jq -r '.status' 2> /dev/null)"; else ssl_check_status="$(curl "${curl_proxy_arg[@]}" --silent --max-time 10 "https://api.glennr.nl/api/ssl-check" 2> /dev/null | grep -oP '(?<="status":")[^"]+')"; fi
   if [[ "${ssl_check_status}" != "OK" ]]; then
     if [[ -e "/etc/ssl/certs/" ]]; then
-      if [[ "$(command -v jq)" ]]; then ssl_check_status="$(curl "${curl_proxy_arg[@]}" --silent --capath /etc/ssl/certs/ "https://api.glennr.nl/api/ssl-check" 2> /dev/null | jq -r '.status' 2> /dev/null)"; else ssl_check_status="$(curl "${curl_proxy_arg[@]}" --silent --capath /etc/ssl/certs/ "https://api.glennr.nl/api/ssl-check" 2> /dev/null | grep -oP '(?<="status":")[^"]+')"; fi
+      if [[ "$(command -v jq)" ]]; then ssl_check_status="$(curl "${curl_proxy_arg[@]}" --silent --max-time 10 --capath /etc/ssl/certs/ "https://api.glennr.nl/api/ssl-check" 2> /dev/null | jq -r '.status' 2> /dev/null)"; else ssl_check_status="$(curl "${curl_proxy_arg[@]}" --silent --max-time 10 --capath /etc/ssl/certs/ "https://api.glennr.nl/api/ssl-check" 2> /dev/null | grep -oP '(?<="status":")[^"]+')"; fi
       if [[ "${ssl_check_status}" == "OK" ]]; then curl_args="--capath /etc/ssl/certs/"; fi
     fi
-    if [[ -z "${curl_args}" && "${ssl_check_status}" != "OK" ]]; then curl_args="--insecure"; fi
+    if [[ -z "${curl_args}" && "${ssl_check_status}" != "OK" ]]; then
+      # Only skip verification on certificate errors, not on timeouts or outages.
+      curl "${curl_proxy_arg[@]}" --silent --output /dev/null --max-time 10 "https://api.glennr.nl/api/ssl-check" 2> /dev/null
+      if [[ "$?" =~ ^(51|60|77)$ ]]; then curl_args="--insecure"; fi
+    fi
   fi
   if [[ -z "${curl_args}" ]]; then curl_args="--silent"; elif [[ "${curl_args}" != *"--silent"* ]]; then curl_args+=" --silent"; fi
   if [[ -n "${curl_proxy_arg[*]}" ]]; then curl_args+=" ${curl_proxy_arg[*]}"; fi
@@ -3390,6 +3394,27 @@ get_distro() {
     elif [[ "${os_codename}" =~ ^(unstable|rolling|nest)$ ]]; then repo_codename="unstable"; os_codename="unstable"; os_id="debian"
     else
       repo_codename="${os_codename}"
+      if [[ -n "$(command -v jq)" ]]; then
+        list_of_distro_versions="$(curl "${curl_argument[@]}" --fail --retry 1 --max-time 5 "https://api.glennr.nl/api/list-versions?list-all" 2> /dev/null | jq -r '.[]' 2> /dev/null | grep -E '^[a-z-]+$')"
+      else
+        list_of_distro_versions="$(curl "${curl_argument[@]}" --fail --retry 1 --max-time 5 "https://api.glennr.nl/api/list-versions?list-all" 2> /dev/null | tr ',' '\n' | sed 's/[][" ]//g' | grep -E '^[a-z-]+$')"
+      fi
+      known_codenames="$(echo "${list_of_distro_versions}" | paste -sd'|')"
+      if [[ -z "${known_codenames}" ]]; then known_codenames="xenial|bionic|focal|jammy|noble|oracular|plucky|questing|resolute|stonking|jessie|stretch|buster|bullseye|bookworm|trixie|forky|duke"; fi
+      original_codename="${os_codename}"
+      for base_id in UBUNTU DEBIAN; do
+        base_codename="$(sed -n "s/^${base_id}_CODENAME=//p" /etc/os-release 2> /dev/null | tr -d '"' | tr '[:upper:]' '[:lower:]')"
+        if [[ "${base_codename}" =~ ^(${known_codenames})$ ]]; then
+          repo_codename="${base_codename}"; os_codename="${base_codename}"; os_id="${base_id,,}"
+          if [[ "${original_codename}" != "${base_codename}" && "${unknown_match_reported}" != 'true' ]]; then
+            original_id="$(sed -n 's/^ID=//p' /etc/os-release | tr -d '"')"
+            full_os_details="$(sed ':a;N;$!ba;s/\n/\\n/g' /etc/os-release | sed 's/"/\\"/g')"
+            curl "${curl_argument[@]}" --retry 1 --max-time 10 -X POST -H "Content-Type: application/json" -d "{\"report-type\": \"unknown-match\", \"distribution\": \"${original_id}\", \"codename\": \"${original_codename}\", \"matched-distribution\": \"${os_id}\", \"matched-codename\": \"${base_codename}\", \"script-name\": \"${script_name}\", \"script-version\": \"${local_version}\", \"full-os-details\": \"${full_os_details}\"}" https://api.glennr.nl/api/missing-distro-support &> /dev/null
+            unknown_match_reported="true"
+          fi
+          break
+        fi
+      done
     fi
     if [[ -n "$(command -v jq)" && "$(jq -r '.database.distribution' "${eus_dir}/db/db.json" 2> /dev/null)" != "${os_codename}" ]]; then
       if [[ "$(dpkg-query --showformat='${version}' --show jq 2> /dev/null | sed -e 's/.*://' -e 's/-.*//g' -e 's/[^0-9.]//g' -e 's/\.//g' | sort -V | tail -n1)" -ge "16" ]]; then
@@ -3901,7 +3926,7 @@ script_version_check() {
 }
 if [[ "$(command -v curl)" ]]; then script_version_check; fi
 
-if ! [[ "${os_codename}" =~ (precise|maya|trusty|utopic|vivid|wily|yakkety|zesty|artful|qiana|rebecca|rafaela|rosa|xenial|sarah|serena|sonya|sylvia|bionic|tara|tessa|tina|tricia|cosmic|disco|eoan|focal|groovy|hirsute|impish|jammy|kinetic|lunar|mantic|noble|oracular|plucky|questing|resolute|stonking|wheezy|jessie|stretch|buster|bullseye|bookworm|trixie|forky|unstable) ]] || [[ -z "$(command -v apt)" || -z "$(command -v dpkg)" ]]; then
+if ! [[ "${os_codename}" =~ ^(precise|trusty|xenial|bionic|cosmic|disco|eoan|focal|groovy|hirsute|impish|jammy|kinetic|lunar|mantic|noble|oracular|plucky|questing|resolute|stonking|wheezy|jessie|stretch|buster|bullseye|bookworm|trixie|forky|duke|utopic|vivid|wily|yakkety|zesty|artful|unstable|${known_codenames:-unstable})$ ]] || [[ -z "$(command -v apt)" || -z "$(command -v dpkg)" ]]; then
   if [[ -e "/etc/os-release" ]]; then full_os_details="$(sed ':a;N;$!ba;s/\n/\\n/g' /etc/os-release | sed 's/"/\\"/g')"; fi
   if [[ -z "$(command -v apt)" || -z "$(command -v dpkg)" ]]; then non_apt_based_linux="true"; fi
   unsupported_no_modify="true"

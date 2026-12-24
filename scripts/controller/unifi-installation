@@ -11,6 +11,14 @@
 #                                                                                                                                                                                                 #
 ###################################################################################################################################################################################################
 
+ |  UniFi Network Application Installation Script  |  Version 9.3.4
+  
+ - Improved detection of unknown distributions based on their Ubuntu or Debian base.
+ - Improved reporting of missing and unknown distribution support.
+ - Improved SSL verification handling, verification is only skipped on certificate errors.
+ 
+ ####
+
  |  UniFi Network Application Installation Script  |  Version 9.3.3
   
  - Added support for Linux Mint 27 Adrien.

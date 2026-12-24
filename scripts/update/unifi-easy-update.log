@@ -11,6 +11,14 @@
 #                                                                                                                                                                                                 #
 ###################################################################################################################################################################################################
 
+ |  UniFi Easy Update Script  |  Version 10.8.9
+  
+ - Improved detection of unknown distributions based on their Ubuntu or Debian base.
+ - Improved reporting of missing and unknown distribution support.
+ - Improved SSL verification handling, verification is only skipped on certificate errors.
+
+ ####
+
  |  UniFi Easy Update Script  |  Version 10.8.8
   
  - Added support for Linux Mint 27 Adrien.
